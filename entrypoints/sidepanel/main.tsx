@@ -146,6 +146,8 @@ createRoot(root).render(
         fullStackPreviewApi={fullStackPreviewApi}
         fullStackPreviewEnabled={fullStackPreviewEnabled}
         connectGitHub={reconnectGitHub}
+        getSession={getStoredPreviewSession}
+        clearSession={clearStoredPreviewSession}
         previewApi={previewApi}
         previewArtifactBaseDomain={previewArtifactBaseDomain}
         previewConfigurationError={previewConfigurationError}

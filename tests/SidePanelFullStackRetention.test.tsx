@@ -16,7 +16,8 @@ import type { BackendCandidate } from "../types/backend"
 import type { FullStackPreview } from "../types/fullstackPreview"
 import { supportedAnalysis } from "./analysisFixture"
 
-vi.mock("../core/preview/sessionStorage", () => ({
+vi.mock("../core/preview/sessionStorage", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../core/preview/sessionStorage")>()),
   clearStoredPreviewSession: vi.fn().mockResolvedValue(undefined),
   getStoredPreviewSession: vi.fn().mockResolvedValue({
     token: "test-session",

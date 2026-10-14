@@ -70,9 +70,32 @@ a {
   padding: 20px 18px 28px;
 }
 .peephole__header {
+  display: flex;
+  align-items: flex-start;
+  flex-wrap: wrap;
+  gap: 12px;
   border-bottom: 1px solid var(--peephole-border-muted);
   margin-bottom: 8px;
   padding-bottom: 16px;
+}
+.peephole__connection {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 6px;
+  margin-left: auto;
+  max-width: 100%;
+  font-size: 12px;
+}
+.peephole__connection-state {
+  color: var(--peephole-success);
+  padding: 8px 0;
+}
+.peephole__connection-error {
+  color: var(--peephole-danger);
+  margin: 0;
+  max-width: 260px;
+  overflow-wrap: anywhere;
 }
 .peephole__eyebrow {
   color: var(--peephole-fg-muted);

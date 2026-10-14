@@ -81,6 +81,36 @@ describe("FullStackPreviewPanel", () => {
     document.body.innerHTML = ""
   })
 
+  it("refreshes a mounted login control after the header connects", async () => {
+    let currentSession: typeof session | null = null
+    const getSession = async () => currentSession
+    const api = createApi()
+    const { container, root } = await renderPanelWithRoot(
+      api,
+      roots,
+      analysis,
+      1_500,
+      vi.fn(),
+      getSession,
+    )
+    expect(getButton(container, "Connect GitHub")).toBeTruthy()
+    await act(async () => {
+      currentSession = session
+      root.render(
+        <FullStackPreviewPanel
+          analysis={analysis}
+          fullStackPreviewApi={api}
+          getSession={getSession}
+          authenticationRevision={1}
+          previewArtifactBaseDomain="preview.example"
+        />,
+      )
+    })
+    expect(findButton(container, "Connect GitHub")).toBeUndefined()
+    expect(getButton(container, "Run full-stack preview")).toBeTruthy()
+    expect(api.create).not.toHaveBeenCalled()
+  })
+
   it("submits the exact frontend/backend pair even when backend-v1 rejects its database requirement", async () => {
     const api = createApi({ create: vi.fn().mockResolvedValue(queued) })
     const container = await renderPanel(api, roots)

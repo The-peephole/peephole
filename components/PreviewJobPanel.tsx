@@ -16,6 +16,7 @@ import { isTrustedPreviewArtifactUrl } from "../core/preview/config"
 import {
   clearStoredPreviewSession,
   getStoredPreviewSession,
+  isPreviewSessionUsable,
   type StoredPreviewSession,
 } from "../core/preview/sessionStorage"
 import type { BuildTargetAnalysis, RepositoryAnalysis } from "../types/analysis"
@@ -23,7 +24,6 @@ import { LEGACY_PREVIEW_CONTRACT_VERSION } from "../types/analysis"
 import type { CreatePreviewJobRequest, PreviewJob } from "../types/preview"
 
 const TERMINAL_STATUSES = new Set(["ready", "failed", "cancelled", "expired"])
-const SESSION_EXPIRY_SKEW_MS = 5_000
 
 type AuthenticationStatus = "checking" | "authenticated" | "unauthenticated"
 
@@ -49,6 +49,7 @@ interface PreviewJobPanelProps {
   getSession?: () => Promise<StoredPreviewSession | null>
   clearSession?: () => Promise<void>
   pollIntervalMs?: number
+  authenticationRevision?: number
 }
 
 export function PreviewJobPanel({
@@ -60,6 +61,7 @@ export function PreviewJobPanel({
   clearSession = clearStoredPreviewSession,
   previewArtifactBaseDomain = null,
   pollIntervalMs = 1_500,
+  authenticationRevision = 0,
 }: PreviewJobPanelProps) {
   const targetAnalysis =
     "target" in analysis ? analysis : toRootBuildTargetAnalysis(analysis)
@@ -76,11 +78,8 @@ export function PreviewJobPanel({
 
     void getSession().then(
       async (session) => {
-        const expiresAt = session ? Date.parse(session.expiresAt) : Number.NaN
-        const authenticated =
-          Boolean(session?.token) &&
-          Number.isFinite(expiresAt) &&
-          expiresAt > Date.now() + SESSION_EXPIRY_SKEW_MS
+        if (!active) return
+        const authenticated = isPreviewSessionUsable(session)
 
         if (!authenticated) await clearSession().catch(() => undefined)
         if (active) {
@@ -97,7 +96,7 @@ export function PreviewJobPanel({
     return () => {
       active = false
     }
-  }, [clearSession, getSession])
+  }, [clearSession, getSession, authenticationRevision])
 
   useEffect(() => {
     activeRequest.current?.abort()

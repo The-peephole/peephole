@@ -1,9 +1,16 @@
-import { useCallback, useState } from "react"
+import { useCallback, useEffect, useRef, useState } from "react"
 
 import { RepositoryAnalysisView } from "../../components/RepositoryAnalysisView"
 import { BackendRuntimeControl } from "../../components/BackendRuntimeControl"
 import { FullStackPreviewPanel } from "../../components/FullStackPreviewPanel"
 import { PreviewJobPanel } from "../../components/PreviewJobPanel"
+import { GitHubConnectionControl } from "../../components/GitHubConnectionControl"
+import {
+  clearStoredPreviewSession,
+  getStoredPreviewSession,
+  subscribeToPreviewSessionChanges,
+  type StoredPreviewSession,
+} from "../../core/preview/sessionStorage"
 import type { BackendRuntimeApi } from "../../core/backendRuntime/apiClient"
 import type { FullStackPreviewApi } from "../../core/fullstack/apiClient"
 import type { PreviewApi } from "../../core/preview/apiClient"
@@ -27,6 +34,8 @@ interface SidePanelAppProps {
   loadRepositoryBranches: RepositoryBranchesLoader
   loadRepositoryLiveDeployment: RepositoryLiveDeploymentLoader
   connectGitHub?: (() => Promise<void>) | null
+  getSession?: () => Promise<StoredPreviewSession | null>
+  clearSession?: () => Promise<void>
   previewApi: PreviewApi | null
   previewArtifactBaseDomain?: string | null
   previewConfigurationError?: string | null
@@ -52,6 +61,8 @@ export function SidePanelApp({
   loadRepositoryBranches,
   loadRepositoryLiveDeployment,
   connectGitHub = null,
+  getSession = getStoredPreviewSession,
+  clearSession = clearStoredPreviewSession,
   previewApi,
   previewConfigurationError = null,
   previewArtifactBaseDomain = null,
@@ -60,6 +71,28 @@ export function SidePanelApp({
   fullStackPreviewApi = null,
   fullStackPreviewEnabled = false,
 }: SidePanelAppProps) {
+  const [authenticationRevision, setAuthenticationRevision] = useState(0)
+  const connecting = useRef<Promise<void> | null>(null)
+  const refreshAuthentication = useCallback(
+    () => setAuthenticationRevision((v) => v + 1),
+    [],
+  )
+  useEffect(
+    () => subscribeToPreviewSessionChanges(refreshAuthentication),
+    [refreshAuthentication],
+  )
+  const connectAndRefresh = useCallback(() => {
+    if (!connectGitHub)
+      return Promise.reject(new Error("GitHub connection is unavailable."))
+    if (connecting.current) return connecting.current
+    connecting.current = connectGitHub()
+      .then(refreshAuthentication)
+      .finally(() => {
+        connecting.current = null
+      })
+    return connecting.current
+  }, [connectGitHub, refreshAuthentication])
+  const connect = connectGitHub ? connectAndRefresh : null
   const [retainedFullStackControl, setRetainedFullStackControl] =
     useState<RetainedFullStackControl | null>(null)
   const updateRetainedFullStackPreview = useCallback(
@@ -78,13 +111,22 @@ export function SidePanelApp({
           <p className="peephole__eyebrow">Repository analysis</p>
           <h1 className="peephole__title">Peephole</h1>
         </div>
+        <GitHubConnectionControl
+          connectGitHub={connect}
+          getSession={getSession}
+          authenticationRevision={authenticationRevision}
+          onSessionExpiry={refreshAuthentication}
+        />
       </header>
 
       {fullStackPreviewEnabled && retainedFullStackControl && (
         <FullStackPreviewPanel
           analysis={retainedFullStackControl.analysis}
           configurationError={previewConfigurationError}
-          connectGitHub={connectGitHub}
+          connectGitHub={connect}
+          getSession={getSession}
+          clearSession={clearSession}
+          authenticationRevision={authenticationRevision}
           fullStackPreviewApi={fullStackPreviewApi}
           key={`active:${retainedFullStackControl.preview.id}`}
           onRetainedPreviewChange={updateRetainedFullStackPreview}
@@ -107,7 +149,10 @@ export function SidePanelApp({
                   <BackendRuntimeControl
                     backendRuntimeApi={backendRuntimeApi}
                     candidate={candidate}
-                    connectGitHub={connectGitHub}
+                    connectGitHub={connect}
+                    getSession={getSession}
+                    clearSession={clearSession}
+                    authenticationRevision={authenticationRevision}
                     key={`${repo.repositoryId}:${repo.commitSha}:${candidate.sourceRoot}`}
                     repository={repo}
                   />
@@ -121,7 +166,10 @@ export function SidePanelApp({
                     <FullStackPreviewPanel
                       analysis={analysis}
                       configurationError={previewConfigurationError}
-                      connectGitHub={connectGitHub}
+                      connectGitHub={connect}
+                      getSession={getSession}
+                      clearSession={clearSession}
+                      authenticationRevision={authenticationRevision}
                       fullStackPreviewApi={fullStackPreviewApi}
                       key={`${analysis.repository.repositoryId}:${analysis.repository.commitSha}:${analysis.target.sourceRoot}`}
                       onCreatePendingChange={options?.onCreatePendingChange}
@@ -140,7 +188,10 @@ export function SidePanelApp({
             <PreviewJobPanel
               analysis={analysis}
               configurationError={previewConfigurationError}
-              connectGitHub={connectGitHub}
+              connectGitHub={connect}
+              getSession={getSession}
+              clearSession={clearSession}
+              authenticationRevision={authenticationRevision}
               key={`${analysis.repository.repositoryId}:${analysis.repository.commitSha}:${analysis.target.sourceRoot}`}
               previewApi={previewApi}
               previewArtifactBaseDomain={previewArtifactBaseDomain}

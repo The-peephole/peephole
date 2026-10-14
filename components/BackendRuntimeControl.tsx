@@ -14,6 +14,7 @@ import {
 import {
   clearStoredPreviewSession,
   getStoredPreviewSession,
+  isPreviewSessionUsable,
   type StoredPreviewSession,
 } from "../core/preview/sessionStorage"
 import type { BackendCandidate } from "../types/backend"
@@ -27,7 +28,6 @@ const TERMINAL_STATUSES = new Set<BackendRuntime["status"]>([
   "cancelled",
   "expired",
 ])
-const SESSION_EXPIRY_SKEW_MS = 5_000
 
 type AuthenticationStatus = "checking" | "authenticated" | "unauthenticated"
 
@@ -52,6 +52,7 @@ export interface BackendRuntimeControlProps {
   getSession?: () => Promise<StoredPreviewSession | null>
   clearSession?: () => Promise<void>
   pollIntervalMs?: number
+  authenticationRevision?: number
 }
 
 /**
@@ -69,6 +70,7 @@ export function BackendRuntimeControl({
   getSession = getStoredPreviewSession,
   clearSession = clearStoredPreviewSession,
   pollIntervalMs = 2_000,
+  authenticationRevision = 0,
 }: BackendRuntimeControlProps) {
   const [state, setState] = useState<BackendRuntimeUiState>({ status: "idle" })
   const [authenticationStatus, setAuthenticationStatus] =
@@ -87,11 +89,8 @@ export function BackendRuntimeControl({
 
     void getSession().then(
       async (session) => {
-        const expiresAt = session ? Date.parse(session.expiresAt) : Number.NaN
-        const authenticated =
-          Boolean(session?.token) &&
-          Number.isFinite(expiresAt) &&
-          expiresAt > Date.now() + SESSION_EXPIRY_SKEW_MS
+        if (!active) return
+        const authenticated = isPreviewSessionUsable(session)
 
         if (!authenticated) await clearSession().catch(() => undefined)
         if (active) {
@@ -108,7 +107,7 @@ export function BackendRuntimeControl({
     return () => {
       active = false
     }
-  }, [clearSession, getSession])
+  }, [clearSession, getSession, authenticationRevision])
 
   useEffect(() => {
     activeRequest.current?.abort()

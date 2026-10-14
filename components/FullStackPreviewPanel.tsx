@@ -29,6 +29,7 @@ import { isTrustedFullStackPreviewUrl } from "../core/preview/config"
 import {
   clearStoredPreviewSession,
   getStoredPreviewSession,
+  isPreviewSessionUsable,
   type StoredPreviewSession,
 } from "../core/preview/sessionStorage"
 import type { BuildTargetAnalysis, RepositoryAnalysis } from "../types/analysis"
@@ -43,7 +44,6 @@ const TERMINAL_STATUSES = new Set<FullStackPreview["status"]>([
   "cancelled",
   "expired",
 ])
-const SESSION_EXPIRY_SKEW_MS = 5_000
 
 type AuthenticationStatus = "checking" | "authenticated" | "unauthenticated"
 
@@ -67,6 +67,7 @@ export interface FullStackPreviewPanelProps {
   getSession?: () => Promise<StoredPreviewSession | null>
   clearSession?: () => Promise<void>
   pollIntervalMs?: number
+  authenticationRevision?: number
   retainedPreview?: FullStackPreview | null
   onRetainedPreviewChange?: (preview: FullStackPreview | null) => void
   onCreatePendingChange?: (pending: boolean) => void
@@ -84,6 +85,7 @@ export function FullStackPreviewPanel({
   getSession = getStoredPreviewSession,
   clearSession = clearStoredPreviewSession,
   pollIntervalMs = 2_000,
+  authenticationRevision = 0,
   retainedPreview,
   onRetainedPreviewChange,
   onCreatePendingChange,
@@ -204,11 +206,8 @@ export function FullStackPreviewPanel({
     let active = true
     void getSession().then(
       async (session) => {
-        const expiresAt = session ? Date.parse(session.expiresAt) : Number.NaN
-        const authenticated =
-          Boolean(session?.token) &&
-          Number.isFinite(expiresAt) &&
-          expiresAt > Date.now() + SESSION_EXPIRY_SKEW_MS
+        if (!active) return
+        const authenticated = isPreviewSessionUsable(session)
         if (!authenticated) await clearSession().catch(() => undefined)
         if (active) {
           setAuthenticationStatus(
@@ -223,7 +222,7 @@ export function FullStackPreviewPanel({
     return () => {
       active = false
     }
-  }, [clearSession, getSession])
+  }, [clearSession, getSession, authenticationRevision])
 
   useEffect(() => {
     const hadActiveRequest = activeRequest.current !== null
