@@ -1,7 +1,8 @@
 # SEC-01 — Legacy production endpoint retirement
 
 Status: implemented on branch `fix/retire-legacy-production-origin`
-(not committed, not merged, not released). Candidate release: v0.3.1.
+(local commits only; not pushed, not merged, not released). Candidate
+release: v0.3.1 (see [RELEASE_V0.3.1.md](RELEASE_V0.3.1.md)).
 
 This is a living maintenance record. The v0.1.0–v0.3.0 release records keep
 their historical text unchanged.
@@ -119,6 +120,11 @@ Nothing below was changed. No request was made to the legacy address, GitHub
 App settings were not opened, and nothing was submitted to the Chrome Web
 Store.
 
+The detailed, shared-credential-aware plan is in
+[SEC_02_OPERATIONAL_SECURITY_PLAN.md](SEC_02_OPERATIONAL_SECURITY_PLAN.md);
+v0.3.1 preparation is recorded in [RELEASE_V0.3.1.md](RELEASE_V0.3.1.md). The
+steps below are the original outline.
+
 ### 6.1 GitHub App
 1. Open the Peephole GitHub App settings (owner account) and record the
    current "Callback URL" and webhook settings. The production callback is
@@ -149,14 +155,12 @@ Store.
    the item; this stops new installs but does not remove installed copies.
 
 ### 6.3 v0.3.1 preparation
-1. Bump the version in `package.json`, the root entry of `package-lock.json`
-   and `wxt.config.ts`; update the release notes/record.
-2. `npm ci`, format, lint, typecheck, `npm test`, `npm run build:public`,
-   `npm run zip:public`; run the public-build checklist in section 4 on the
-   ZIP; record its SHA-256.
-3. Follow-up (not done here, scope): the public build still declares the
-   `identity` permission although sign-in is gone. Dropping it in retired
-   builds would reduce the permission warning.
+Done in the follow-up change (SEC-02); see
+[RELEASE_V0.3.1.md](RELEASE_V0.3.1.md): the version is 0.3.1 in
+`package.json`, the lockfile root and `wxt.config.ts`; the retired public build
+no longer requests `identity` and denies all framing; the ZIP and its SHA-256
+are recorded there. The first SEC-01 change had left `identity` in place on
+purpose, to keep that change minimal.
 
 ### 6.4 Restoring the service later
 - Local: `npm run dev` / `npm run build` with `WXT_PREVIEW_API_BASE_URL`

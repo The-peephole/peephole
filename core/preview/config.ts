@@ -75,6 +75,43 @@ export function resolvePreviewServiceConfig(
   }
 }
 
+/**
+ * Least privilege for the manifest. `identity` exists only for the GitHub
+ * sign-in window (`browser.identity` is used nowhere else), so a retired build,
+ * which has no sign-in, does not request it. `sidePanel` and `storage` are
+ * used by repository analysis itself (side panel, theme and navigation state).
+ */
+export function getExtensionPermissions(
+  service: Pick<PreviewServiceBuildConfig, "retired">,
+): string[] {
+  return service.retired
+    ? ["sidePanel", "storage"]
+    : ["identity", "sidePanel", "storage"]
+}
+
+/**
+ * Extension-page `frame-src`. A retired build has no preview and therefore no
+ * iframe at all, so framing is denied entirely (no loopback, no artifact
+ * origin). Other builds keep the loopback-plus-artifact-domain policy.
+ */
+export function getExtensionFrameSrc(
+  service: Pick<PreviewServiceBuildConfig, "retired" | "artifactBaseDomain">,
+): string {
+  return service.retired
+    ? "frame-src 'none';"
+    : getPreviewFrameSrc(service.artifactBaseDomain)
+}
+
+const EXTENSION_DESCRIPTION = "Preview a GitHub repository before you clone it."
+const RETIRED_EXTENSION_DESCRIPTION =
+  "Analyze a public GitHub repository's stack and structure before you clone it. Remote preview is temporarily unavailable."
+
+export function getExtensionDescription(
+  service: Pick<PreviewServiceBuildConfig, "retired">,
+): string {
+  return service.retired ? RETIRED_EXTENSION_DESCRIPTION : EXTENSION_DESCRIPTION
+}
+
 export function parsePreviewApiBaseUrl(
   value: string | undefined,
 ): string | null {

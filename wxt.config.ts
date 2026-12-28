@@ -1,29 +1,30 @@
 import { defineConfig } from "wxt"
 
 import {
+  getExtensionDescription,
+  getExtensionFrameSrc,
+  getExtensionPermissions,
   getPreviewApiHostPermission,
-  getPreviewFrameSrc,
   resolvePreviewServiceConfig,
 } from "./core/preview/config"
 
 export default defineConfig({
   modules: ["@wxt-dev/module-react"],
   manifest: () => {
-    // A retired (public) build gets no preview API host permission and no
-    // artifact frame origin; a retired legacy address fails the build.
-    const {
-      apiBaseUrl: previewApiBaseUrl,
-      artifactBaseDomain: previewArtifactBaseDomain,
-    } = resolvePreviewServiceConfig({
+    // A retired (public) build gets no preview API host permission, no
+    // sign-in permission and no framing at all; a retired legacy address
+    // fails the build.
+    const service = resolvePreviewServiceConfig({
       retired: import.meta.env.WXT_PREVIEW_SERVICE_RETIRED,
       apiBaseUrl: import.meta.env.WXT_PREVIEW_API_BASE_URL,
       artifactBaseDomain: import.meta.env.WXT_PREVIEW_ARTIFACT_BASE_DOMAIN,
     })
+    const previewApiBaseUrl = service.apiBaseUrl
 
     return {
       name: "Peephole",
-      description: "Preview a GitHub repository before you clone it.",
-      version: "0.3.0",
+      description: getExtensionDescription(service),
+      version: "0.3.1",
       icons: {
         16: "icons/peephole-16.png",
         32: "icons/peephole-32.png",
@@ -31,7 +32,7 @@ export default defineConfig({
         128: "icons/peephole-128.png",
       },
       minimum_chrome_version: "116",
-      permissions: ["identity", "sidePanel", "storage"],
+      permissions: getExtensionPermissions(service),
       host_permissions: [
         "https://api.github.com/*",
         ...(previewApiBaseUrl
@@ -51,7 +52,7 @@ export default defineConfig({
         // listed here; LocalArtifactHost defaults to 127.0.0.1 anyway.
         extension_pages:
           "script-src 'self'; object-src 'self'; " +
-          getPreviewFrameSrc(previewArtifactBaseDomain),
+          getExtensionFrameSrc(service),
       },
     }
   },
