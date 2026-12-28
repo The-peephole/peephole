@@ -1,95 +1,110 @@
-# SEC-02 — Operational security plan for the retired production service
+# SEC-02 — Credential retirement plan for the retired production service
 
 Status: **PLAN ONLY. Nothing in this document has been executed.** No GitHub
-App setting, token, secret or AWS resource was changed, opened or tested, and
-no request was made to the retired address. Every action needs the owner's
-explicit approval and is performed by the owner in the provider's UI.
+App setting, token, secret or AWS resource was changed, and no request was made
+to the retired address. Every change below needs the owner's explicit approval
+and is made by the owner in the provider's own interface.
 
-This plan is deliberately conservative about what is known. It does not claim
-that any credential was exposed or that the old address was reassigned.
-Because the hosting account is closed and unreachable, the maintainers cannot
-inspect the server, so the plan treats credentials that lived only on that
-server as "cannot be proven unused" and retires them where it is safe to do so.
+The plan is deliberately conservative about what is known. It does not claim
+that any credential was exposed. The hosting account is closed, so the
+maintainers cannot inspect the server; credentials that lived only there are
+treated as "cannot be proven unused" and are retired only where that is safe.
 
 Related: [SEC_01_LEGACY_ORIGIN_RETIREMENT.md](SEC_01_LEGACY_ORIGIN_RETIREMENT.md),
-[RELEASE_V0.3.1.md](RELEASE_V0.3.1.md).
+[RELEASE_V0.3.1.md](RELEASE_V0.3.1.md),
+[V0_3_1_MANUAL_ACCEPTANCE.md](V0_3_1_MANUAL_ACCEPTANCE.md).
 
-## 1. Credential inventory and blast radius
+## 1. What could and could not be read (SEC-03B, read-only)
 
-Sources: `.env.example`, `docs/GITHUB_APP_AUTH.md`,
-`docs/GITHUB_API_REQUEST_OPTIMIZATION.md`, local restore notes. Values were
-never read or printed.
+Credential values were never read or printed.
 
-The rule for every row: **identify the credential first, check what else uses
-it, and only then revoke.** A revoke that is wrong is more damaging than a
-credential left alone for a few more days, because several of these may be
-shared with other projects or with the owner's own tooling.
+| Question | How it was checked | Result |
+| --- | --- | --- |
+| Who can manage it? | The maintainer's signed-in GitHub account (`gh`, token not printed) | The account is a user and an **active admin of the `The-peephole` organization**, so it can manage organization-owned Apps. |
+| Which Apps are installed on the organization? | `GET /orgs/The-peephole/installations` | Two, both unrelated to Peephole's sign-in: `claude` and `chatgpt-codex-connector`. The Peephole GitHub App is **not** an installed App (it is used only for user authorization, so this is expected). They must not be touched. |
+| Slug, ID and owner of the Peephole GitHub App | Public lookup of likely slugs; search of 14,574 local text files (repository and restored operational records) | **Not found.** No local record of the slug, Client ID or owner exists. UNKNOWN. |
+| Callback URL list, retired callback, local-development callbacks | App settings can be read through the API only with the App's own signed credential, which is not available and must not be used | **UNKNOWN.** The production callback value is not recorded locally either; only its form (`…/v1/auth/github/callback`) is. |
+| Client Secrets: count, creation dates, last use | Same as above | **UNKNOWN.** |
+| Whether the App is shared with another project | Same as above | **UNKNOWN.** |
+| The server GitHub token and the Gateway token | GitHub has no API that lists a user's personal access tokens | **UNKNOWN.** Not identifiable without the owner's token list. |
 
-| # | Credential / setting | Where it lived | Could it be shared? | Planned action | Check before acting | Collateral if wrong |
-| --- | --- | --- | --- | --- | --- | --- |
-| 1 | GitHub App **Callback URL** (expected to be the retired Preview API's `/v1/auth/github/callback`; inferred from `.env.example`, **verify**) | GitHub App settings of the Peephole App | Only if the App itself is shared; GitHub lets one App hold several callback URLs | Remove only the entry that points at the retired host. Keep entries used for local development. | Open the App settings and read the whole list; confirm which App it is. | Removing a local-dev callback breaks local sign-in only. |
-| 2 | GitHub App **Client Secret** (`PEEPHOLE_GITHUB_APP_CLIENT_SECRET`) | Server environment; likely also in local `.env.local` files | Possibly copied into local dev `.env.local` (three files existed in the old PC backup, inside the encrypted archive) | Generate a new secret, then delete the old one. Update local `.env.local` files that really use this App. | Confirm no other deployment uses the same App. | Local sign-in stops until `.env.local` is updated. |
-| 3 | GitHub App **private key(s)** | GitHub App settings | The docs say the server does not use installation tokens; a key may exist anyway | List the keys in the App settings; delete a key only if it has no known consumer. | Check "last used" for each key. | A used key would stop working. |
-| 4 | `PEEPHOLE_GITHUB_TOKEN` (server GitHub reads) | Server environment | **Yes, possibly.** The docs allow a fine-grained or a classic PAT; it may be a personal token also used by other tools | Find which token it is (name, creation date, last-used, scopes). Revoke only if it is dedicated to Peephole. If it is shared, replace it in the other consumers first, or leave it and note the decision. | GitHub → Settings → Developer settings → tokens: name/notes, "last used". Do not revoke the token behind the `gh` login on the workstation. | Revoking a shared PAT breaks unrelated tools. |
-| 5 | `PEEPHOLE_GITHUB_GATEWAY_TOKEN` | Server environment (gateway default OFF; may never have been created) | The docs call it dedicated, scope-less classic PAT | If it exists, revoke it. | Confirm the name/purpose in the token list. | Low; scope-less token reads public data only. |
-| 6 | `PEEPHOLE_GITHUB_OAUTH_STATE_SECRET`, `PEEPHOLE_SESSION_SIGNING_SECRET` | Server environment only | No external verifier exists | No provider action possible. Treat as retired. Generate new values for any future deployment. | None | None |
-| 7 | `PEEPHOLE_DATABASE_URL` and the temporary-database roles | Server-local PostgreSQL | Only if the same password was reused elsewhere | None if the password was unique. If reused anywhere, change it there. | Owner's password manager. | — |
-| 8 | AWS access keys / CLI profile and the account's remaining resources | Workstation (`~/.aws` exists; contents not inspected) and the closed account | Possibly other projects use the same profile | When the account is reactivated or still honors the key, deactivate then delete the key. Otherwise nothing to do. Do not paste keys into any tool. | Inspect the profile names locally, not the values. | A key used by another project would stop working. |
-| 9 | Local `.env.local` files and `.claude/settings.local.json` (inside the encrypted archive in the old PC backup) | Workstation backup | They may contain the values above | Do not decrypt automatically. After items 2 and 4 are decided, the owner updates them. | The owner opens the archive deliberately. | — |
-| 10 | Chrome Web Store account, extension ID, signing | Google / Chrome Web Store | Unrelated to the server | **No action.** Not touched by this plan. | — | — |
+So the owner must read the App settings and the token list directly. Section 4
+says exactly what to look at and record.
 
-Explicitly **out of scope** and must not be revoked as part of this plan: the
-workstation's `gh` login, any token or key belonging to other projects, the
-Chrome Web Store account, GitHub accounts and the repositories.
+## 2. Classification
 
-## 2. Proposed sequence (each step needs approval)
+Classes: **KEEP**; **RETIRABLE** (used only by the retired production
+environment); **REISSUE** (needed again later, so replace rather than delete);
+**HOLD** (shared use not confirmed, so no change yet).
 
-1. **Read-only review (no change).** The owner opens the GitHub App settings
-   and the personal access token list and records, for items 1–5, the current
-   state: callback URLs, secret/key creation and last-used dates, token names
-   and last-used dates. This is also the evidence for any suspicious use: the
-   GitHub security/audit logs and the tokens' "last used" fields show whether
-   anything unexpected happened. Absence of anomalies is not proof of absence.
-2. **Decide shared or dedicated** for item 4 and item 8 with that evidence.
-3. **Remove the retired Callback URL** (item 1). If GitHub rejects an empty
-   list for this App (UNKNOWN), keep one local-development callback or
-   suspend the App instead.
-4. **Rotate the Client Secret** (item 2) and update local `.env.local` files
-   that use it.
-5. **Revoke dedicated tokens** (items 4 if dedicated, 5) and delete unused
-   keys (item 3).
-6. **AWS** (item 8): only if access to the account is regained; nothing else.
-7. **Record** what was done (dates, which items, who) in the private
-   operational record, not in this repository.
+| # | Item | Class | Rule |
+| --- | --- | --- | --- |
+| 1 | Callback URL entry that points at the retired production address | **RETIRABLE** (priority 1) | Remove this one entry once its host is confirmed to be the retired address. |
+| 2 | Callback URL entries for local development | **KEEP** | Needed for the local sign-in flow. |
+| 3 | The GitHub App itself, its Client ID, its installations and users' authorizations | **KEEP** | Not deleted, not uninstalled; do not use "Revoke all user tokens", visibility or ownership changes. |
+| 4 | Client Secret(s) | **HOLD** until section 4 is done | If a secret is used only by the retired server, it is RETIRABLE: delete it and **do not create a new one**. If the same secret is also in the maintainer's local development files, it is REISSUE: replace it when local sign-in is next needed, not now. If it cannot be told apart, keep it. |
+| 5 | GitHub App private key(s) | **RETIRABLE** if the key list shows none in use | The documentation says the server did not use installation tokens. Delete only a key that has no use recorded. |
+| 6 | `PEEPHOLE_GITHUB_TOKEN` (server GitHub reads) | **HOLD** | May be a personal token used by other tools. Retire only if its name and last-use show it was dedicated to Peephole. |
+| 7 | `PEEPHOLE_GITHUB_GATEWAY_TOKEN` | **RETIRABLE** if it exists | The documentation calls it a dedicated scope-less classic token; the gateway defaulted to off and it may never have been created. Confirm the token's name first. |
+| 8 | OAuth state and session signing secrets | **KEEP** (nothing to do) | Existed only in the server environment; no provider setting exists. Generate new ones for any future deployment. |
+| 9 | Database URL and tenant role passwords | **HOLD** | Server-local. Act only if the same password was reused somewhere. |
+| 10 | AWS access keys / CLI profile on the workstation | **HOLD** | Contents were not inspected. If the account is reactivated, deactivate and delete; otherwise nothing to do. |
+| 11 | Local `.env.local` files and tool settings inside the encrypted archive of the old PC | **HOLD** | Not opened. Update them only after items 4 and 6 are decided. |
+| 12 | Chrome Web Store account, extension ID | **KEEP** | Unrelated to the server. |
+| 13 | The organization's other installed Apps (`claude`, `chatgpt-codex-connector`) and the maintainer's own `gh` login | **KEEP** | Out of scope; never revoke as part of this plan. |
 
-Order matters: removing the Callback URL first closes the path where GitHub
-could redirect an authorization code to the retired host. Rotating the secret
-second makes any copy of the old secret useless.
+Never create a new secret just to replace one that is being retired. A new
+secret is issued only when a working sign-in is actually going to be used again.
 
-## 3. Verification after each step (by the owner)
+## 3. Change requests (each needs approval; none executed)
 
-- The Callback list no longer contains the retired host.
-- The old Client Secret is no longer listed; local sign-in works with the new
-  one (or fails predictably until `.env.local` is updated).
-- Revoked tokens show as removed; unrelated tools (`gh`, CI, other services)
-  still work.
-- No other App, repository or token setting changed (compare with the
-  step-1 record).
+| ID | Target | Change | Impact | Rollback | Verify afterwards |
+| --- | --- | --- | --- | --- | --- |
+| CR-1 | The Peephole GitHub App → General → Callback URL list | Remove only the entry whose host is the retired address. Keep every other entry. If the list would become empty and GitHub does not allow that (UNKNOWN), keep one local-development entry. | Sign-in through the retired address can no longer complete. Local sign-in is unaffected. | Add the entry back. | The list no longer contains the retired host; nothing else changed. |
+| CR-2 | Same App → Client secrets | Only if section 4 shows a secret used solely by the retired server: delete it. No replacement is created. | The retired server could no longer exchange sign-in codes with it (it cannot run anyway). | Not restorable; a new secret can be issued if needed. | The secret no longer appears; local sign-in unchanged. |
+| CR-3 | Same App → Private keys | Only if a key has no recorded use: delete it. | None for current features. | Not restorable; can be issued again. | Key list. |
+| CR-4 | Personal access token list → the Gateway token | If the token exists and its name shows it is the Peephole gateway token: revoke. | None for other tools (scope-less token). | Not restorable. | Token list. |
+| CR-5 | Personal access token list → the server GitHub token | Only after its name, scopes and last use show it is dedicated to Peephole: revoke. Otherwise **do nothing**. | If shared, revoking breaks unrelated tools. | Not restorable. | Other tools still work. |
 
-## 4. Rollback and risk notes
+Order: CR-1 first, then the rest as the evidence allows. CR-1 is independent of
+all secrets and has the smallest impact.
 
-- GitHub secrets and tokens cannot be restored once deleted; they can only be
-  issued again. That is why shared credentials are identified before any
-  deletion.
-- The consequences of a wrong Callback removal are limited to sign-in for
-  local development, which can be re-added.
-- Chrome extension users are protected by publishing v0.3.1, not by these
-  steps; until they update, v0.3.0 keeps its old behavior.
+## 4. Read-only review for the owner (record, do not change)
 
-## 5. Open questions (UNKNOWN today)
+Record in the private operational record, not in this repository:
 
-- Which callback URLs, secrets and keys the App currently holds.
-- Whether `PEEPHOLE_GITHUB_TOKEN` is dedicated or a personal token used
-  elsewhere, and whether the gateway token was ever created.
-- Whether the old PC's encrypted archive contains copies of these values.
-- Whether GitHub allows this App to exist with no callback URL.
+1. Find the App. Look in both places: the organization (`github.com` →
+   `The-peephole` → Settings → Developer settings → GitHub Apps) and the
+   personal account (Settings → Developer settings → GitHub Apps). Note which
+   one owns the Peephole App, its slug and its Client ID.
+2. Open **General** and note, without copying any secret:
+   - every Callback URL and its host (which one is the retired address; which
+     are `127.0.0.1`/local);
+   - the Client secrets list: how many, created date, last used;
+   - the Private keys list: how many, created date, last used;
+   - whether "Request user authorization (OAuth) during installation" and
+     "Expire user authorization tokens" are on;
+   - where the App can be installed.
+3. Open **Advanced** and note recent deliveries, if any.
+4. Open Settings → Developer settings → **Personal access tokens** (classic and
+   fine-grained): note each token's name, scopes and last-used date. Identify
+   the two used by Peephole by name or by last-use; if neither can be
+   identified, treat them as HOLD.
+5. Decide whether the same App or tokens are used by another project or tool
+   (for example other repositories, CI, or local tools) before approving any
+   change request.
+
+For future assistance: share only names, counts, dates and Callback hosts, never
+secret values.
+
+## 5. Must not be done as part of this plan
+Deleting or transferring the GitHub App; uninstalling Apps; "Revoke all user
+tokens"; revoking the maintainer's own `gh` login or other personal
+credentials in bulk; touching the Chrome Web Store account; creating a secret
+that nothing will use.
+
+## 6. Open questions
+- Which account owns the App, and which callbacks, secrets and keys it holds.
+- Whether the App or any token is shared with another project.
+- Whether GitHub accepts an App with no callback URL.
+- Whether the encrypted archive of the old PC holds copies of any of these.

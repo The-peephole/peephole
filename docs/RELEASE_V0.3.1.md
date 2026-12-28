@@ -2,13 +2,16 @@
 
 | Channel | Status |
 | --- | --- |
-| Source branch | `fix/retire-legacy-production-origin` (local). Not pushed, not merged. |
+| Source branch | `fix/retire-legacy-production-origin`, Draft PR #73. **Not merged.** |
+| Product code | Unchanged since commit `465194c`. Later commits only change documentation (`PRIVACY.md`, release and security records). |
+| `PRIVACY.md` | Updated on this branch (commit `70dc065`); it goes live when merged to `main` (the store links to that file). |
 | GitHub release / tag | **NOT CREATED.** The existing `v0.3.0` tag and release are unchanged. |
-| Chrome Web Store submission | **NOT SUBMITTED.** Everything under "Chrome Web Store" below is a draft. |
+| Chrome Web Store submission | **NOT SUBMITTED.** The text under "Chrome Web Store" is final, pending the owner's approval. |
 | Chrome Web Store public version | **0.3.0**, "updated October 19, 2026" (anonymous read of the public listing on 2026-12-28; the Dashboard state needs the owner's login and is UNKNOWN). The listing's privacy-policy link is `.../blob/main/PRIVACY.md`. |
 | Public package | `peephole-0.3.1-chrome.zip`, built with `npm run zip:public` (see "Verification record"). |
 | Hosted preview service | **Not operated.** The AWS account that hosted it is closed. v0.3.1 does not depend on it. |
-| Operational security actions | **NOT PERFORMED.** Planned in [SEC_02_OPERATIONAL_SECURITY_PLAN.md](SEC_02_OPERATIONAL_SECURITY_PLAN.md). |
+| Operational security actions | **NOT PERFORMED.** Classified and planned in [SEC_02_OPERATIONAL_SECURITY_PLAN.md](SEC_02_OPERATIONAL_SECURITY_PLAN.md); each change needs the owner's approval. |
+| Manual acceptance | Procedure in [V0_3_1_MANUAL_ACCEPTANCE.md](V0_3_1_MANUAL_ACCEPTANCE.md) (signed-in page and docked Side Panel). **Not yet performed.** |
 
 This record is written before submission. The v0.1.0 to v0.3.0 records are
 kept unchanged ([RELEASE_V0.3.0.md](RELEASE_V0.3.0.md) and earlier).
@@ -112,11 +115,11 @@ Removing permissions does not require users to re-approve the extension.
 - 프리뷰·로그인·서버 소스 코드는 저장소에 그대로 있어서, 서비스를 다시 운영할 수
   있게 되면 기능을 복원할 수 있습니다.
 
-## Chrome Web Store (draft, NOT submitted)
+## Chrome Web Store (final text, NOT submitted)
 
-All text below needs the owner's review. The Dashboard labels and the live
-answers are not recorded in this repository; confirm each item in the live
-Dashboard.
+The texts below are the ones to submit, pending the owner's approval. The
+Dashboard labels and the live answers are not recorded in this repository;
+confirm each item in the live Dashboard.
 
 ### Short summary (132 characters maximum; this is 126)
 
@@ -156,7 +159,7 @@ Dashboard.
 
 ### Dashboard items that need a manual change or re-check
 
-1. **Description, short summary, single purpose:** replace with the drafts above.
+1. **Description, short summary, single purpose:** replace with the texts above.
 2. **Permission justifications:** remove `identity` and the preview API host
    entry; reword `storage`.
 3. **Data usage / user-data disclosure (re-check every checkbox):** v0.3.1 has
@@ -169,7 +172,8 @@ Dashboard.
    requires.
 4. **Remote code:** unchanged ("No").
 5. **Privacy policy:** see the next section. The listing URL tracks `main`, so
-   the amended policy is published only when the owner merges it.
+   the amended policy is published only when this PR is merged. Merge first,
+   then submit.
 6. **Screenshots and promotional images:** any image that shows a preview or
    the sign-in flow no longer matches the product; replace or remove it.
    Keep the Side Panel analysis screenshots.
@@ -177,30 +181,20 @@ Dashboard.
 8. **Privacy practices certifications:** accept only while the build and the
    published policy stay accurate.
 
-### Privacy policy: proposed changes (`PRIVACY.md` is NOT changed in this branch)
+### Privacy policy (implemented on this branch, commit `70dc065`)
 
-`PRIVACY.md` is served from `main`, and installed copies of v0.3.0 behave as
-the current text describes until they update. Editing it belongs to the same
-owner decision as the merge, so the text below is a proposal.
+`PRIVACY.md` now has a "Service status and versions" section, scopes the
+sign-in, preview, full-stack and server-storage sections to versions up to
+0.3.0 and the former service, adds "Data held by the former preview service"
+(not inspectable by the maintainers; whether it still exists or was deleted is
+**not confirmed**, and the policy claims neither), replaces the
+deletion-request promise with what users can do themselves (revoke the
+Peephole GitHub App in GitHub settings, update or uninstall), and keeps the
+issue link for privacy questions. The effective date is set to
+December 28, 2026; confirm it on the day the PR is merged.
 
-1. Add a section near the top:
-
-   > **Service status.** Peephole's hosted preview service is no longer
-   > operated. Version 0.3.1 and later contain no sign-in and no connection to
-   > a Peephole server; they read public repository data directly from GitHub
-   > and keep only user-interface state in `browser.storage.session`. The
-   > sections on GitHub authentication, preview and build data, full-stack
-   > preview, configuration values and server-side storage describe earlier
-   > versions (up to 0.3.0) and any future hosted service.
-
-2. In "Local and server-side storage" and "Your choices": state that 0.3.1
-   stores no Peephole session and that older sessions are removed.
-3. Decide, with the owner, what to say about data that the former service may
-   still hold. The repository cannot establish whether the infrastructure and
-   its backups have been deleted; do not state that data was deleted unless it
-   is verified. Suggested neutral wording: "The maintainers no longer operate
-   the former hosting infrastructure and have no access to it."
-4. Update the effective date when it is published.
+The policy is served from `main`, and installed v0.3.0 copies behave as the
+earlier text described until they update; the new text covers both situations.
 
 ## Verification record
 
@@ -272,12 +266,15 @@ Limits and findings you should know:
 - Anonymous GitHub API requests share a 60/hour quota, which is why the
   full-stack fixture and the Vite + React fixture were checked in separate
   runs.
-- Evidence (outside the repository): `C:\dev\evidence\peephole\SEC-03A\`.
+- The run's logs, screenshots, network logs and scripts are kept by the
+  maintainer outside the repository, with SHA-256 checksums.
 
 ### Manual pre-submission checklist
 
-The automated run above covers items 1–3. Repeat them once by hand in a normal
-profile before upload, with a signed-in GitHub session for the control itself.
+The full procedure (dedicated test profile, signed-in GitHub page, docked Side
+Panel, expected result for each step) is in
+[V0_3_1_MANUAL_ACCEPTANCE.md](V0_3_1_MANUAL_ACCEPTANCE.md). In short, repeat
+these once by hand with a signed-in GitHub session for the control itself:
 
 1. `chrome://extensions` → Developer mode → Load unpacked the public build:
    no error is listed for the manifest or the CSP; the permission list shows
@@ -291,11 +288,15 @@ profile before upload, with a signed-in GitHub session for the control itself.
 
 ## Privacy policy review (SEC-03A)
 
-Reviewed against the current `PRIVACY.md` (effective October 18, 2026) and the
+Reviewed against the earlier `PRIVACY.md` (effective October 18, 2026) and the
 two situations that exist at the same time: **installed v0.3.0 copies** that
 still behave as described, and **data the former service may still hold**.
 
-| # | Finding in the current text | Why it needs attention | Proposed handling |
+The findings below were the input to the policy change above; items 1–7 are
+now handled in `PRIVACY.md` as described in the last column, and item 8 is
+deliberately not cited in the policy.
+
+| # | Finding in the earlier text | Why it needs attention | Handling |
 | --- | --- | --- | --- |
 | 1 | It describes a running service in the present tense ("builds … in an isolated Peephole preview service", "The production service stores …", "communicates with … the production Peephole service"). | The hosting account is closed and the service is not operated. | Add the "Service status" section proposed above and scope those sections to versions up to 0.3.0. |
 | 2 | v0.3.0 stays installed and published until v0.3.1 is live. Using sign-in or a preview there still sends data to the old address. | The policy calls that destination "the Peephole server". Its current operator is not known. | Say that older versions may contact an address the maintainers no longer operate, that users should update, and that they should not use sign-in or previews in older versions. Do not state that the address is, or is not, controlled by anyone. |
@@ -306,5 +307,20 @@ still behave as described, and **data the former service may still hold**.
 | 7 | The listing links to `…/blob/main/PRIVACY.md`. | Any edit goes live when it reaches `main`, not when the extension is published. | Merge the policy change before (or together with) the Dashboard submission, and update the effective date then. |
 | 8 | AWS told the owner the closed account's resources may be permanently deleted after a stated date (2027-02-12, as reported by the owner; not verified here). | A deletion date is not evidence of deletion. | Do not cite it as a retention schedule in the policy. |
 
-Nothing here changes the extension. These are edits for `PRIVACY.md`, to be
-made by the owner together with the merge decision.
+Nothing here changes the extension.
+
+## Release target and rebuild check
+
+The product code of v0.3.1 is the code of commit `465194c`; every later commit
+on the branch changes documentation only (`git diff --name-only 465194c HEAD`
+lists only `docs/` and `PRIVACY.md`). The release commit is the commit that
+`main` points at after PR #73 is merged. Before tagging and before uploading to
+the Chrome Web Store:
+
+1. On that commit run `npm ci`, then `npm run zip:public`.
+2. The ZIP's SHA-256 must equal
+   `5116c07d8cf70fe1ae2850b8a903c2669a3fd8458f55e3520b410d016a0a208a` (the
+   build is reproducible and documentation does not enter the package). A
+   different hash means the code differs from what was verified: stop and
+   investigate.
+3. Tag `v0.3.1` on that commit and attach that ZIP to the GitHub Release.

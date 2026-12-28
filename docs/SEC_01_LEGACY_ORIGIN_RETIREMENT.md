@@ -19,35 +19,36 @@ Elastic IP:
   `frame-src`).
 
 The legacy IP is the one recorded in `docs/RELEASE_V0.1.0.md` and the
-Chrome Web Store notes (`3.34.33.24`). Because the hostnames embed the IP, anyone who is later assigned that IP can
-serve valid TLS certificates for every name under it. Current ownership of the
-address is **UNKNOWN**; it must be assumed reassignable.
+Chrome Web Store notes. Because the hostnames embed the IP, whoever holds that
+IP controls those names. Current ownership of the address is **UNKNOWN**; it
+must be assumed reassignable.
 
 The source tree itself never hard-coded the address: it was injected at build
 time through `WXT_PREVIEW_API_BASE_URL` / `WXT_PREVIEW_ARTIFACT_BASE_DOMAIN`.
 The exposure is therefore (a) the already published v0.3.0 package and
 (b) any future build made with the old values.
 
-## 2. What an installed v0.3.0 can send to that address
+## 2. What installed older versions send to that address
 
-Evidence: `core/preview/githubConnection.ts`, `core/preview/apiClient.ts`,
-`core/fullstack/apiClient.ts`, and the shipped v0.3.0 bundle (host
-permission and CSP read from the release ZIP).
+Only when the user acts (code reading; in a real browser, the shipped v0.3.0
+made no request to the address when it was installed and a GitHub repository
+page was opened). Evidence: `core/preview/githubConnection.ts`,
+`core/preview/apiClient.ts`, `core/fullstack/apiClient.ts`, and the shipped
+v0.3.0 bundle.
 
-| Trigger | Sent to the legacy host |
-| --- | --- |
-| User clicks Connect GitHub | `GET v1/auth/github/start` opens an interactive browser window on that host (`redirect_uri`, `client_state`, PKCE `code_challenge`); then `POST v1/auth/session` with the OAuth `code`, `state` and `codeVerifier`. |
-| User builds a static preview | `Authorization: Bearer <session>` plus the repository/commit/build plan. |
-| User starts a full-stack preview | Bearer session plus the preview request; with the M12 build flag, **user-typed configuration values**. |
-| A preview becomes ready | The extension frames an artifact URL under the legacy artifact domain (sandboxed iframe, separate site). |
+- **Connect GitHub:** the sign-in flow runs through that address (a browser
+  window opens on it, and the one-time sign-in result is exchanged with it).
+- **Build or full-stack preview:** the Peephole session token and the preview
+  request, and, where the user typed any, configuration values.
+- **Previews:** the extension displays preview content from the legacy artifact
+  domain.
 
-A server answering at that address could therefore present a look-alike sign-in
-page inside the OAuth window, receive typed configuration values, and supply
-arbitrary job status/artifact URLs. The session token lives only in
-`browser.storage.session` (cleared when the browser restarts or the extension
-updates). v0.3.0 did **not** ship the GitHub gateway, so no token is attached
-to GitHub reads. All of the above is derived from code reading; no request to
-the address was made or tested.
+The session token is kept only in `browser.storage.session` (cleared when the
+browser restarts or the extension updates). v0.3.0 did not ship the GitHub
+gateway, so no token is attached to GitHub reads. Because the maintainers
+cannot confirm who operates that address, **users of v0.3.0 and earlier should
+update and should not sign in or request previews in an older version.** This
+is derived from code reading; no request to the address was made or tested.
 
 ## 3. What this change does
 
@@ -120,27 +121,16 @@ Nothing below was changed. No request was made to the legacy address, GitHub
 App settings were not opened, and nothing was submitted to the Chrome Web
 Store.
 
-The detailed, shared-credential-aware plan is in
+The credential plan, with the classification of every item and the shared-use
+checks that must happen before anything is revoked, is in
 [SEC_02_OPERATIONAL_SECURITY_PLAN.md](SEC_02_OPERATIONAL_SECURITY_PLAN.md);
-v0.3.1 preparation is recorded in [RELEASE_V0.3.1.md](RELEASE_V0.3.1.md). The
-steps below are the original outline.
+v0.3.1 preparation is in [RELEASE_V0.3.1.md](RELEASE_V0.3.1.md).
 
 ### 6.1 GitHub App
-1. Open the Peephole GitHub App settings (owner account) and record the
-   current "Callback URL" and webhook settings. The production callback is
-   expected to be `https://api.<legacy-ip>.sslip.io/v1/auth/github/callback`
-   (inferred from `PEEPHOLE_GITHUB_APP_CALLBACK_URL` in `.env.example`;
-   **verify**).
-2. Remove or replace that Callback URL so GitHub can no longer redirect an
-   authorization `code` to the retired host. Whether GitHub accepts an empty
-   callback for this app is UNKNOWN; if not, point it at a non-routable
-   placeholder you control, or suspend the App.
-3. Rotate: generate a new Client Secret and delete the old one; revoke the
-   server-side classic PAT(s) used for `PEEPHOLE_GITHUB_TOKEN`. The session
-   signing and OAuth state secrets lived only in the unreachable server
-   environment; they cannot be rotated anywhere else and become irrelevant
-   once the server is gone.
-4. Optionally revoke existing user authorizations (App settings).
+See the SEC-02 plan. In short: remove only the Callback URL entry that points
+at the retired address (keep local-development entries), and change secrets or
+tokens only after confirming they are not shared with anything else. The App,
+its installations and user authorizations are not deleted.
 
 ### 6.2 Chrome Web Store
 1. Check the Dashboard for the currently published version (UNKNOWN: the last
