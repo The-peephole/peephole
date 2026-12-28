@@ -8,6 +8,7 @@ import {
   combinedResult,
   COMBINED_GATE,
   preflightCombinedHost,
+  runscListProvesNoContainers,
   safeDiagnostic,
   takeCombinedParent,
   validateAttestation,
@@ -323,5 +324,61 @@ describe("combined integration safety (portable; no DB/runsc)", () => {
         now: new Date(),
       }),
     ).rejects.toThrow("D2A-RECEIPT-WRITE-FAILED")
+  })
+})
+
+describe("runscListProvesNoContainers (reclamation container check)", () => {
+  const ok = { exitCode: 0, timedOut: false }
+
+  it("accepts a successful empty array", () => {
+    expect(runscListProvesNoContainers({ ...ok, stdout: "[]\n" })).toBe(true)
+  })
+
+  it("accepts a successful JSON null as this runsc's empty-list response", () => {
+    expect(runscListProvesNoContainers({ ...ok, stdout: "null\n" })).toBe(true)
+  })
+
+  it("rejects an array that contains a container", () => {
+    const stdout = JSON.stringify([{ id: "a".repeat(32), bundle: "/b" }])
+    expect(runscListProvesNoContainers({ ...ok, stdout })).toBe(false)
+  })
+
+  it.each([
+    ["malformed JSON", "{not json"],
+    ["empty output", ""],
+    ["a bare object", "{}"],
+    ["a string", '"[]"'],
+    ["a number", "0"],
+    ["a boolean", "false"],
+    ["null embedded in an object", '{"containers":null}'],
+  ])("rejects %s", (_name, stdout) => {
+    expect(runscListProvesNoContainers({ ...ok, stdout })).toBe(false)
+  })
+
+  it("rejects a failed runsc command even when stdout looks empty", () => {
+    expect(
+      runscListProvesNoContainers({
+        exitCode: 1,
+        timedOut: false,
+        stdout: "null",
+      }),
+    ).toBe(false)
+    expect(
+      runscListProvesNoContainers({
+        exitCode: null,
+        timedOut: false,
+        stdout: "[]",
+      }),
+    ).toBe(false)
+  })
+
+  it("rejects a timed-out command even with exit code 0 and an empty list", () => {
+    expect(
+      runscListProvesNoContainers({
+        exitCode: 0,
+        timedOut: true,
+        stdout: "[]",
+      }),
+    ).toBe(false)
   })
 })
