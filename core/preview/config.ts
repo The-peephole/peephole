@@ -7,6 +7,74 @@ export class PreviewConfigurationError extends Error {
   }
 }
 
+/**
+ * SEC-01: the original production deployment (an Elastic IP whose hostnames
+ * embed the address, e.g. `api.<ip>.sslip.io` / `<ip>.nip.io`) was retired
+ * together with its AWS account. The address may now belong to someone else,
+ * so the extension must never again send a session, an OAuth request, or any
+ * other request there. The pattern below is the retired IPv4 address with
+ * dot or dash separators; it must be a whole number in each position, so an
+ * address that merely contains the same digits (an extra leading or trailing
+ * digit) is not matched. The address is kept out of this comment on purpose;
+ * tests/legacyOriginRetirement.test.tsx spells it out.
+ */
+const RETIRED_LEGACY_PRODUCTION_ADDRESS =
+  /(^|[^\d])3[.-]34[.-]33[.-]24($|[^\d])/
+
+export function isRetiredLegacyHost(hostname: string): boolean {
+  return RETIRED_LEGACY_PRODUCTION_ADDRESS.test(hostname.trim().toLowerCase())
+}
+
+const RETIRED_LEGACY_HOST_MESSAGE =
+  "This Peephole production address has been retired and cannot be used."
+
+export const PREVIEW_SERVICE_RETIRED_MESSAGE =
+  "Peephole's remote preview service is temporarily unavailable. Repository analysis, stack detection and deployment discovery still work."
+
+export interface PreviewServiceBuildInput {
+  /** WXT_PREVIEW_SERVICE_RETIRED: "true" | "false" | unset. */
+  retired: string | undefined
+  /** WXT_PREVIEW_API_BASE_URL */
+  apiBaseUrl: string | undefined
+  /** WXT_PREVIEW_ARTIFACT_BASE_DOMAIN */
+  artifactBaseDomain: string | undefined
+}
+
+export interface PreviewServiceBuildConfig {
+  retired: boolean
+  apiBaseUrl: string | null
+  artifactBaseDomain: string | null
+}
+
+/**
+ * The single place that turns build-time environment values into the preview
+ * service configuration, so the manifest, background worker, options page and
+ * side panel can never disagree. A build marked retired (public builds use
+ * `wxt build --mode public`, see `.env.public`) ignores every other preview
+ * value: no API client, no sign-in, no host permission and no artifact frame
+ * origin exist in that build. Development builds are unaffected.
+ */
+export function resolvePreviewServiceConfig(
+  input: PreviewServiceBuildInput,
+): PreviewServiceBuildConfig {
+  const flag = input.retired?.trim().toLowerCase() ?? ""
+  if (flag !== "" && flag !== "true" && flag !== "false") {
+    throw new PreviewConfigurationError(
+      "WXT_PREVIEW_SERVICE_RETIRED must be true or false.",
+    )
+  }
+  if (flag === "true") {
+    return { retired: true, apiBaseUrl: null, artifactBaseDomain: null }
+  }
+  return {
+    retired: false,
+    apiBaseUrl: parsePreviewApiBaseUrl(input.apiBaseUrl),
+    artifactBaseDomain: parsePreviewArtifactBaseDomain(
+      input.artifactBaseDomain,
+    ),
+  }
+}
+
 export function parsePreviewApiBaseUrl(
   value: string | undefined,
 ): string | null {
@@ -24,6 +92,12 @@ export function parsePreviewApiBaseUrl(
     throw new PreviewConfigurationError(
       "WXT_PREVIEW_API_BASE_URL must be an absolute URL.",
     )
+  }
+
+  // Checked on the parsed hostname so alternate IPv4 spellings that the URL
+  // parser normalizes (hex, decimal integer) are caught too.
+  if (isRetiredLegacyHost(url.hostname)) {
+    throw new PreviewConfigurationError(RETIRED_LEGACY_HOST_MESSAGE)
   }
 
   if (url.username || url.password || url.search || url.hash) {
@@ -56,6 +130,9 @@ export function parsePreviewArtifactBaseDomain(
 ): string | null {
   const domain = value?.trim().toLowerCase()
   if (!domain) return null
+  if (isRetiredLegacyHost(domain)) {
+    throw new PreviewConfigurationError(RETIRED_LEGACY_HOST_MESSAGE)
+  }
   if (
     domain.length > 253 ||
     domain === "localhost" ||

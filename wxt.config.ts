@@ -3,20 +3,22 @@ import { defineConfig } from "wxt"
 import {
   getPreviewApiHostPermission,
   getPreviewFrameSrc,
-  parsePreviewArtifactBaseDomain,
-  parsePreviewApiBaseUrl,
+  resolvePreviewServiceConfig,
 } from "./core/preview/config"
 
 export default defineConfig({
   modules: ["@wxt-dev/module-react"],
   manifest: () => {
-    const previewApiBaseUrl = parsePreviewApiBaseUrl(
-      import.meta.env.WXT_PREVIEW_API_BASE_URL,
-    )
-
-    const previewArtifactBaseDomain = parsePreviewArtifactBaseDomain(
-      import.meta.env.WXT_PREVIEW_ARTIFACT_BASE_DOMAIN,
-    )
+    // A retired (public) build gets no preview API host permission and no
+    // artifact frame origin; a retired legacy address fails the build.
+    const {
+      apiBaseUrl: previewApiBaseUrl,
+      artifactBaseDomain: previewArtifactBaseDomain,
+    } = resolvePreviewServiceConfig({
+      retired: import.meta.env.WXT_PREVIEW_SERVICE_RETIRED,
+      apiBaseUrl: import.meta.env.WXT_PREVIEW_API_BASE_URL,
+      artifactBaseDomain: import.meta.env.WXT_PREVIEW_ARTIFACT_BASE_DOMAIN,
+    })
 
     return {
       name: "Peephole",

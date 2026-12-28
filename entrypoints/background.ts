@@ -14,7 +14,8 @@ import { RepositoryDeploymentsLoader } from "../core/github/repositoryDeployment
 import { RepositoryStructureLoader } from "../core/github/repositoryStructureLoader"
 import { TargetKnownFilesLoader } from "../core/github/targetKnownFiles"
 import { clearLegacyStoredGitHubToken } from "../core/github/tokenStorage"
-import { parsePreviewApiBaseUrl } from "../core/preview/config"
+import { resolvePreviewServiceConfig } from "../core/preview/config"
+import { clearSessionForRetiredService } from "../core/preview/retiredService"
 import {
   clearStoredPreviewSession,
   getStoredPreviewSession,
@@ -26,6 +27,7 @@ import { createSidePanelThemeStore } from "../core/sidepanel/themeStorage"
 
 export default defineBackground(() => {
   void clearLegacyStoredGitHubToken()
+  if (isPreviewServiceRetired()) void clearSessionForRetiredService()
   const githubClient = new GitHubClient({
     requestCache: {},
     ...createGitHubTransport(),
@@ -106,6 +108,18 @@ export default defineBackground(() => {
   )
 })
 
+function isPreviewServiceRetired(): boolean {
+  try {
+    return resolvePreviewServiceConfig({
+      retired: import.meta.env.WXT_PREVIEW_SERVICE_RETIRED,
+      apiBaseUrl: undefined,
+      artifactBaseDomain: undefined,
+    }).retired
+  } catch {
+    return false
+  }
+}
+
 /**
  * Signed-in users read public GitHub data through the Preview API gateway
  * (server-owned credential, shared cache); everyone else keeps the direct
@@ -116,9 +130,14 @@ function createGitHubTransport():
   if (import.meta.env.WXT_GITHUB_GATEWAY_ENABLED !== "true") return {}
   let previewApiBaseUrl: string | null
   try {
-    previewApiBaseUrl = parsePreviewApiBaseUrl(
-      import.meta.env.WXT_PREVIEW_API_BASE_URL,
-    )
+    // A retired or legacy-origin build resolves to no URL, so the gateway
+    // (which would attach the stored session token) is never created and
+    // GitHub reads stay on the direct unauthenticated path.
+    previewApiBaseUrl = resolvePreviewServiceConfig({
+      retired: import.meta.env.WXT_PREVIEW_SERVICE_RETIRED,
+      apiBaseUrl: import.meta.env.WXT_PREVIEW_API_BASE_URL,
+      artifactBaseDomain: undefined,
+    }).apiBaseUrl
   } catch {
     return {}
   }

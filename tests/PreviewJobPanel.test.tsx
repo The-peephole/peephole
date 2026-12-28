@@ -405,7 +405,7 @@ describe("PreviewJobPanel", () => {
 
   it.each([
     [
-      "https://artifact-12345678-1234-1234-1234-123456789abc.3.34.33.24.nip.io/path",
+      "https://artifact-12345678-1234-1234-1234-123456789abc.203.0.113.10.nip.io/path",
       true,
     ],
     ["https://artifact-12345678-1234-1234-1234-123456789abc.evil.com/", false],
@@ -424,7 +424,7 @@ describe("PreviewJobPanel", () => {
         roots,
         1500,
         supportedAnalysis,
-        "3.34.33.24.nip.io",
+        "203.0.113.10.nip.io",
       )
       await act(async () => getButton("Build preview").click())
       const iframe = container.querySelector("iframe")

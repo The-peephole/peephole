@@ -9,10 +9,12 @@ import { createRepositoryBranchesMessageLoader } from "../../core/github/branchM
 import { createLiveDeploymentMessageLoader } from "../../core/github/liveDeploymentMessages"
 import { PreviewApiClient } from "../../core/preview/apiClient"
 import {
-  parsePreviewApiBaseUrl,
-  parsePreviewArtifactBaseDomain,
+  PREVIEW_SERVICE_RETIRED_MESSAGE,
+  resolvePreviewServiceConfig,
+  type PreviewServiceBuildConfig,
 } from "../../core/preview/config"
 import { connectGitHub } from "../../core/preview/githubConnection"
+import { clearSessionForRetiredService } from "../../core/preview/retiredService"
 import {
   clearStoredPreviewSession,
   getStoredPreviewSession,
@@ -58,13 +60,34 @@ let fullStackPreviewApi: FullStackPreviewApiClient | null = null
 let reconnectGitHub: (() => Promise<void>) | null = null
 let previewArtifactBaseDomain: string | null = null
 let previewConfigurationError: string | null = null
+let serviceConfig: PreviewServiceBuildConfig | null = null
+try {
+  serviceConfig = resolvePreviewServiceConfig({
+    retired: import.meta.env.WXT_PREVIEW_SERVICE_RETIRED,
+    apiBaseUrl: import.meta.env.WXT_PREVIEW_API_BASE_URL,
+    artifactBaseDomain: import.meta.env.WXT_PREVIEW_ARTIFACT_BASE_DOMAIN,
+  })
+} catch (error) {
+  previewConfigurationError =
+    error instanceof Error
+      ? error.message
+      : "Preview service configuration is invalid."
+}
+// SEC-01: a retired (public) build has no remote service at all. The remote
+// features below are forced off so no retained full-stack state is restored
+// and no control is offered; repository analysis is unaffected.
+const serviceRetired = serviceConfig?.retired ?? false
+if (serviceRetired) {
+  previewConfigurationError = PREVIEW_SERVICE_RETIRED_MESSAGE
+  void clearSessionForRetiredService()
+}
 // Production deliberately leaves this false. This is separate from preview
 // API configuration so a static-preview deployment can never advertise an
 // unwired /v1/backend-runtimes endpoint.
 const backendRuntimeEnabled =
-  import.meta.env.WXT_BACKEND_RUNTIME_ENABLED === "true"
+  !serviceRetired && import.meta.env.WXT_BACKEND_RUNTIME_ENABLED === "true"
 const fullStackPreviewEnabled =
-  import.meta.env.WXT_FULLSTACK_PREVIEW_ENABLED === "true"
+  !serviceRetired && import.meta.env.WXT_FULLSTACK_PREVIEW_ENABLED === "true"
 // M12 (D-035): off unless the build opts in AND the server enables
 // PEEPHOLE_USER_ENVIRONMENT; the server rejects configuration otherwise.
 const userEnvironmentEnabled =
@@ -72,12 +95,8 @@ const userEnvironmentEnabled =
   import.meta.env.WXT_USER_ENVIRONMENT_ENABLED === "true"
 
 try {
-  const previewApiBaseUrl = parsePreviewApiBaseUrl(
-    import.meta.env.WXT_PREVIEW_API_BASE_URL,
-  )
-  previewArtifactBaseDomain = parsePreviewArtifactBaseDomain(
-    import.meta.env.WXT_PREVIEW_ARTIFACT_BASE_DOMAIN,
-  )
+  const previewApiBaseUrl = serviceConfig?.apiBaseUrl ?? null
+  previewArtifactBaseDomain = serviceConfig?.artifactBaseDomain ?? null
   previewApi = previewApiBaseUrl
     ? new PreviewApiClient(previewApiBaseUrl, {
         getSession: getStoredPreviewSession,

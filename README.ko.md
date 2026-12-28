@@ -210,14 +210,18 @@ npm ci
 
 `.env.example`을 `.env.local`로 복사하고, 로컬 `PEEPHOLE_DATABASE_URL`을 지정한 뒤 `WXT_PREVIEW_API_BASE_URL`을 `http://127.0.0.1:8787`로 설정하세요. `WXT_` 변수의 값은 확장 프로그램 번들에 그대로 포함되므로, 자격 증명이나 서버 비밀 값을 절대 넣지 마세요.
 
-| 명령                         | 용도                              |
-| ---------------------------- | --------------------------------- |
-| `npm run dev`                | WXT 확장 프로그램 개발 모드 시작  |
-| `npm run dev:preview-server` | 로컬 Preview API와 워커 루프 시작 |
-| `npm test`                   | portable Vitest 테스트 실행       |
-| `npm run typecheck`          | WXT 타입 생성 후 TypeScript 검사  |
-| `npm run lint`               | ESLint 실행                       |
-| `npm run build`              | Chrome 확장 프로그램 빌드         |
+> **공개용 빌드 (SEC-01).** 기존에 호스팅하던 프리뷰 서비스는 종료되었습니다. 배포할 확장 프로그램은 `npm run build:public` / `npm run zip:public`으로 빌드하세요. 이 빌드에는 프리뷰 서버, 로그인, 프리뷰용 host permission이 없으며 저장소 분석은 그대로 동작합니다. 종료된 운영 주소는 빌드와 확장 프로그램 모두에서 거부됩니다. 자세한 내용과 외부 후속 계획: [docs/SEC_01_LEGACY_ORIGIN_RETIREMENT.md](docs/SEC_01_LEGACY_ORIGIN_RETIREMENT.md)
+
+| 명령                         | 용도                                      |
+| ---------------------------- | ----------------------------------------- |
+| `npm run dev`                | WXT 확장 프로그램 개발 모드 시작          |
+| `npm run build:public`       | 배포용 프로덕션 빌드 (프리뷰 서비스 종료) |
+| `npm run zip:public`         | 공개 빌드 ZIP                             |
+| `npm run dev:preview-server` | 로컬 Preview API와 워커 루프 시작         |
+| `npm test`                   | portable Vitest 테스트 실행               |
+| `npm run typecheck`          | WXT 타입 생성 후 TypeScript 검사          |
+| `npm run lint`               | ESLint 실행                               |
+| `npm run build`              | Chrome 확장 프로그램 빌드                 |
 
 인증 GitHub 읽기 Gateway는 서버 전용 `PEEPHOLE_GITHUB_GATEWAY_TOKEN`을 사용합니다(scope 없는 classic PAT 필요). 기존 Preview admission 및 서버 GitHub 조회는 `PEEPHOLE_GITHUB_TOKEN`을 계속 사용하며, Gateway 전용 토큰이 없으면 기존 토큰으로 대체하지 않습니다. 서버 `PEEPHOLE_GITHUB_GATEWAY_ENABLED`와 확장 `WXT_GITHUB_GATEWAY_ENABLED`는 모두 기본 OFF입니다. 자세한 내용은 [Gateway 설정](docs/GITHUB_API_REQUEST_OPTIMIZATION.md#configuration-rollout-and-rollback)을 참고하세요.
 
