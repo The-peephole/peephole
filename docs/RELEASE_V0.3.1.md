@@ -5,6 +5,7 @@
 | Source branch | `fix/retire-legacy-production-origin` (local). Not pushed, not merged. |
 | GitHub release / tag | **NOT CREATED.** The existing `v0.3.0` tag and release are unchanged. |
 | Chrome Web Store submission | **NOT SUBMITTED.** Everything under "Chrome Web Store" below is a draft. |
+| Chrome Web Store public version | **0.3.0**, "updated October 19, 2026" (anonymous read of the public listing on 2026-12-28; the Dashboard state needs the owner's login and is UNKNOWN). The listing's privacy-policy link is `.../blob/main/PRIVACY.md`. |
 | Public package | `peephole-0.3.1-chrome.zip`, built with `npm run zip:public` (see "Verification record"). |
 | Hosted preview service | **Not operated.** The AWS account that hosted it is closed. v0.3.1 does not depend on it. |
 | Operational security actions | **NOT PERFORMED.** Planned in [SEC_02_OPERATIONAL_SECURITY_PLAN.md](SEC_02_OPERATIONAL_SECURITY_PLAN.md). |
@@ -230,7 +231,53 @@ Not verified: loading the package in a real Chrome profile and the Chrome Web
 Store review outcome. `frame-src 'none'` is a standard CSP value but has not
 been confirmed in Chrome's extension loader for this package.
 
+### Browser acceptance (SEC-03A, 2026-12-28)
+
+The ZIP above was unpacked into a new directory and loaded into Chrome 159
+in a **throw-away profile** (a separate `--user-data-dir`; the user's own
+Chrome profile and installed extensions were not touched). Chrome 159 ignores
+`--load-extension`, so the build was installed with the DevTools protocol
+method `Extensions.loadUnpacked`. The retired address was blocked at the DNS
+layer (a resolver rule) and the whole browser's network log was inspected
+afterwards.
+
+| Check | Result |
+| --- | --- |
+| Chrome loads the unpacked v0.3.1 build | PASS: enabled, no manifest errors, no install warnings; host access only `api.github.com` and `github.com` (content script). `chrome.runtime.getManifest()` equals the expected permissions, host permissions and CSP. |
+| Options page | PASS: unavailable notice, status "disconnected", Connect GitHub disabled. |
+| Side Panel (public Vite + React repository) | PASS: analysis renders; stack React + Vite, npm; build plan; deployment section ("Not detected"); preview target selector. |
+| Branch selection (fixture with several branches) | PASS: choosing another branch re-analyzes at that branch's commit (`759e7c5` → `e10b081` on the full-stack fixture). |
+| GitHub theme sync | PASS: changing the GitHub page theme (visible tab) switches the panel `light` → `dark`. |
+| Service-unavailable notice | PASS: shown; Build preview disabled; no Connect GitHub button; no full-stack controls. |
+| Console and CSP | PASS: 0 errors/warnings and 0 CSP violations on the Side Panel, the options page and the GitHub page; Chrome's extension error list empty. |
+| Side Panel network | PASS: only its own origin and `api.github.com`. |
+| Retired address | PASS: 0 requests and 0 DNS lookups in the NetLog of the whole browser (about 240,000 events, service worker included). A positive control (an unrelated dummy name under the same blocked suffix) is detected by the same check. |
+| Reference: shipped v0.3.0 in the same harness | Loads with the legacy host permission as expected; also performs no request on page load. |
+
+Limits and findings you should know:
+
+- **The Peephole control does not appear on the logged-out GitHub page, and
+  it does not in the shipped v0.3.0 either.** The content script mounts only
+  next to the signed-in Watch/Star/Fork labels (`Watch: …`, `Star owner/repo`,
+  `Fork owner/repo`); the logged-out header has `You must be signed in to …`
+  labels. This is existing behavior unrelated to SEC-01/02, and no GitHub
+  login was used. To exercise the mount and click path anyway, the test
+  **simulated** the signed-in labels on the page DOM: the control mounted and
+  a real mouse click bound the Side Panel to the repository. Behavior on a
+  genuinely signed-in page was **not** tested.
+- The Side Panel was opened as a normal tab with the exact URL the extension
+  builds; the docked Side Panel was not driven (headless Chrome).
+- The theme observer is frame-scheduled, so it only reacts in a visible tab
+  (normal browser behavior); the test brought the GitHub tab to the front.
+- Anonymous GitHub API requests share a 60/hour quota, which is why the
+  full-stack fixture and the Vite + React fixture were checked in separate
+  runs.
+- Evidence (outside the repository): `C:\dev\evidence\peephole\SEC-03A\`.
+
 ### Manual pre-submission checklist
+
+The automated run above covers items 1–3. Repeat them once by hand in a normal
+profile before upload, with a signed-in GitHub session for the control itself.
 
 1. `chrome://extensions` → Developer mode → Load unpacked the public build:
    no error is listed for the manifest or the CSP; the permission list shows
@@ -241,3 +288,23 @@ been confirmed in Chrome's extension loader for this package.
 3. DevTools → Network on the Side Panel and the service worker: requests go
    only to `api.github.com`.
 4. Record the final ZIP SHA-256 once more before upload.
+
+## Privacy policy review (SEC-03A)
+
+Reviewed against the current `PRIVACY.md` (effective October 18, 2026) and the
+two situations that exist at the same time: **installed v0.3.0 copies** that
+still behave as described, and **data the former service may still hold**.
+
+| # | Finding in the current text | Why it needs attention | Proposed handling |
+| --- | --- | --- | --- |
+| 1 | It describes a running service in the present tense ("builds … in an isolated Peephole preview service", "The production service stores …", "communicates with … the production Peephole service"). | The hosting account is closed and the service is not operated. | Add the "Service status" section proposed above and scope those sections to versions up to 0.3.0. |
+| 2 | v0.3.0 stays installed and published until v0.3.1 is live. Using sign-in or a preview there still sends data to the old address. | The policy calls that destination "the Peephole server". Its current operator is not known. | Say that older versions may contact an address the maintainers no longer operate, that users should update, and that they should not use sign-in or previews in older versions. Do not state that the address is, or is not, controlled by anyone. |
+| 3 | Retention: expiry "controls access … not deletion"; log, backup and infrastructure retention "depends on production operations". | The maintainers cannot reach the infrastructure, so they cannot delete or inspect anything. | Replace deletion promises with a factual statement that the maintainers no longer have access. Do not write that data was deleted. |
+| 4 | "Your choices" offers deletion requests through a GitHub issue. | The maintainers cannot act on them. | Remove the promise. Point users to what they can do themselves: revoke the Peephole GitHub App under GitHub → Settings → Applications, and uninstall or update the extension. |
+| 5 | Data categories held by the former service (per the current implementation): the numeric GitHub user ID as `github:<id>`, repository/commit/job and artifact records, a hashed IP-based quota scope. The OAuth access token was not persisted and M12 configuration values were kept in memory only. | These are what could remain, and also what could not. | Keep the factual list, labelled as "the former service", so users can judge the exposure; do not overstate or understate it. |
+| 6 | "Data sharing" names AWS as the hosting provider. | Still true historically. | Mark as past tense for the former service. |
+| 7 | The listing links to `…/blob/main/PRIVACY.md`. | Any edit goes live when it reaches `main`, not when the extension is published. | Merge the policy change before (or together with) the Dashboard submission, and update the effective date then. |
+| 8 | AWS told the owner the closed account's resources may be permanently deleted after a stated date (2027-02-12, as reported by the owner; not verified here). | A deletion date is not evidence of deletion. | Do not cite it as a retention schedule in the policy. |
+
+Nothing here changes the extension. These are edits for `PRIVACY.md`, to be
+made by the owner together with the merge decision.
