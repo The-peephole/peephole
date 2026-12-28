@@ -144,6 +144,9 @@ interface HostSample {
   sandboxes: number
   allowed: string
   pgMs: number
+  nodeCores: number
+  nodeMainCores: number
+  nodeBusyThreads: number
 }
 interface Raw {
   t: number
@@ -185,6 +188,20 @@ const psi = (f: string): number => {
   )
   return m ? Number(m[1]) : 0
 }
+const TICKS = 100
+let prevTicks = new Map<string, number>()
+function nodeThreadTicks(): Map<string, number> {
+  const out = new Map<string, number>()
+  for (const tid of readdirSync("/proc/self/task"))
+    try {
+      const raw = readFileSync(`/proc/self/task/${tid}/stat`, "utf8")
+      const f = raw.slice(raw.lastIndexOf(")") + 2).split(" ")
+      out.set(tid, Number(f[11] ?? 0) + Number(f[12] ?? 0))
+    } catch {
+      /* thread exited */
+    }
+  return out
+}
 let prevRaw = rawCounters()
 let latestPgMs = 0
 let pgFailures = 0
@@ -218,7 +235,22 @@ function takeSample(): HostSample {
     sandboxes: 0,
     allowed: "",
     pgMs: latestPgMs,
+    nodeCores: 0,
+    nodeMainCores: 0,
+    nodeBusyThreads: 0,
   }
+  const ticks = nodeThreadTicks()
+  let tot = 0
+  let busy = 0
+  for (const [tid, v] of ticks) {
+    const delta = v - (prevTicks.get(tid) ?? v)
+    tot += delta
+    if (delta / (dt * TICKS) > 0.1) busy += 1
+    if (tid === String(process.pid)) s.nodeMainCores = delta / (dt * TICKS)
+  }
+  s.nodeCores = tot / (dt * TICKS)
+  s.nodeBusyThreads = busy
+  prevTicks = ticks
   prevRaw = cur
   return s
 }
@@ -800,6 +832,9 @@ async function main(): Promise<void> {
           sandboxesMax: Math.max(...hostAll((x) => x.sandboxes)),
           sandboxMemMaxMb: Math.max(...hostAll((x) => x.sandboxMemMb)),
           pgMsMax: Math.max(...hostAll((x) => x.pgMs)),
+          nodeCoresMax: Math.max(...hostAll((x) => x.nodeCores)),
+          nodeMainMax: Math.max(...hostAll((x) => x.nodeMainCores)),
+          nodeBusyThreadsMax: Math.max(...hostAll((x) => x.nodeBusyThreads)),
           allowedCpus: [...new Set(win.map((x) => x.allowed).filter(Boolean))],
         },
         workerErrors: errors.slice(0, 3),
