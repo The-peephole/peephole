@@ -1,6 +1,6 @@
 {
   "name": "peephole",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "private": true,
   "type": "module",
   "scripts": {
@@ -8,7 +8,9 @@
     "dev:preview-server": "tsx watch services/local-preview/devServer.ts",
     "start:production": "tsx services/production/server.ts",
     "build": "wxt build",
+    "build:public": "node scripts/build-public.mjs build",
     "zip": "wxt zip",
+    "zip:public": "node scripts/build-public.mjs zip",
     "typecheck": "wxt prepare && tsc --noEmit",
     "test": "vitest run",
     "test:postgres": "tsx scripts/testPostgres.ts",

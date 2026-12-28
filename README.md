@@ -225,9 +225,13 @@ npm ci
 
 Copy `.env.example` to `.env.local`, provide a local `PEEPHOLE_DATABASE_URL`, and point `WXT_PREVIEW_API_BASE_URL` to `http://127.0.0.1:8787`. Never put credentials or server secrets in a `WXT_` variable because those values are bundled into the extension.
 
+> **Public builds (SEC-01).** The original hosted preview service was retired. Build the extension you publish with `npm run build:public` / `npm run zip:public`: it has no preview server, no sign-in and no preview host permission, and repository analysis keeps working. The retired production address is rejected by the build and by the extension. Details and the external follow-up plan: [docs/SEC_01_LEGACY_ORIGIN_RETIREMENT.md](docs/SEC_01_LEGACY_ORIGIN_RETIREMENT.md).
+
 | Command | Purpose |
 | --- | --- |
 | `npm run dev` | Start WXT extension development mode |
+| `npm run build:public` | Production build for publishing (preview service retired) |
+| `npm run zip:public` | ZIP of the public build |
 | `npm run dev:preview-server` | Start the local Preview API and worker loop |
 | `npm test` | Run the portable Vitest suite |
 | `npm run typecheck` | Generate WXT types and run TypeScript checks |

@@ -1,19 +1,40 @@
 # Peephole Privacy Policy
 
-Effective date: October 18, 2026
+Effective date: December 28, 2026
 
-Peephole is a Chrome extension that analyzes public GitHub repositories and,
-when requested, builds supported static frontends in an isolated Peephole
-preview service so that you can inspect them before cloning. Newer versions
-can also run a narrow, supported frontend-plus-backend combination as a
-full-stack preview, described below.
+Peephole is a Chrome extension that analyzes public GitHub repositories so that
+you can inspect their technology stack, structure, and deployment information
+before cloning them. Peephole does not use analytics, advertising, or tracking
+services, and it does not sell user data.
 
-This policy covers the data handled by the published Peephole extension
-versions and the Peephole preview service. Some features described below exist
-only in newer versions. Depending on the installed version and the feature you
-use, Peephole may perform only some of the operations described here. Peephole
-does not use analytics, advertising, or tracking services, and it does not sell
-user data.
+## Service status and versions
+
+**Version 0.3.1 and later.** The hosted Peephole preview service is no longer
+operated. Version 0.3.1 and later have no sign-in and make no connection to
+any Peephole server. They read public repository data directly from GitHub in
+your browser and keep only user-interface state in browser session storage.
+Remote previews and **Connect GitHub** are temporarily unavailable in these
+versions. Repository analysis is unchanged.
+
+**Versions up to 0.3.0.** Earlier versions could, when you chose **Connect
+GitHub** or requested a preview, send data to a Peephole preview service, as
+described in the sections below. That service is no longer operated by the
+maintainers, the older versions still contain its web address, and the
+maintainers cannot confirm who operates anything at that address today. If you
+have an older version, update the extension to the latest version (Chrome
+normally does this automatically; you can check at `chrome://extensions`), and
+do not use **Connect GitHub** or request a preview in an older version.
+
+**Data of the former service.** The maintainers no longer have access to the
+infrastructure that hosted the former service. Whether data it stored still
+exists has not been confirmed. See "Data held by the former preview service"
+below.
+
+The sections on GitHub authentication, preview and build data, full-stack
+preview, configuration values, and server-side storage describe versions up to
+0.3.0 and the former service. They are kept so that people who used those
+versions can see what was handled. Some features described below exist only in
+some of those versions.
 
 ## Data Peephole accesses
 
@@ -68,8 +89,12 @@ credential to fetch repository contents.
 
 ## GitHub authentication
 
-Building a preview requires you to choose **Connect GitHub**. Peephole uses a
-GitHub App OAuth flow to verify your identity. During that flow:
+_Versions up to 0.3.0 and the former service only. Version 0.3.1 and later have
+no sign-in._
+
+In those versions, building a preview required you to choose **Connect
+GitHub**. Peephole used a GitHub App OAuth flow to verify your identity. During
+that flow:
 
 - the extension and Peephole server handle a short-lived authorization code,
   signed state, and PKCE verifier;
@@ -80,8 +105,8 @@ GitHub App OAuth flow to verify your identity. During that flow:
 - Peephole uses the resulting identifier in the form `github:<numeric-id>` as
   the requester identity for preview jobs and quotas.
 
-The current server implementation does not persist the GitHub OAuth access
-token. The token is not returned to or stored by the extension.
+According to the server implementation, the GitHub OAuth access token was not
+persisted, and it was not returned to or stored by the extension.
 
 After identity verification, the server issues a signed Peephole session that
 normally expires after 30 minutes. The extension stores that session token and
@@ -90,6 +115,9 @@ out removes it. Peephole also removes the legacy personal-access-token storage
 key used by older builds.
 
 ## Preview and build data
+
+_Versions up to 0.3.0 and the former service only. Version 0.3.1 and later
+cannot request previews._
 
 When you request a preview, the extension sends the public repository ID,
 owner, name, exact commit SHA, and preview contract version to the Peephole
@@ -123,6 +151,9 @@ time-limited HTTPS URL. Anyone who receives a valid artifact URL may be able to
 view it until it expires, so do not share the URL unnecessarily.
 
 ## Full-stack preview
+
+_Versions up to 0.3.0 and the former service only. Version 0.3.1 and later have
+no full-stack preview._
 
 Newer versions may offer a full-stack preview for a narrow supported shape: a
 Vite + React frontend and an Express backend using npm in the same public
@@ -205,12 +236,16 @@ How the current implementation handles them:
   logs or error messages; errors name the variable, not its value. Peephole
   does not record the backend process's own output.
 
-These describe the current implementation; they are not a guarantee that a
+These describe the implementation of the former service; they are not a guarantee that a
 value can never be exposed. In particular, the repository's code, anyone with
 the preview URL, and your own browser profile (including other extensions or
 developer tools with access to the page) may be able to see what you enter.
 
 ## Local and server-side storage
+
+Version 0.3.1 and later store no Peephole session and no preview state; they
+remove a Peephole session left in `browser.storage.session` by an older
+version. The remainder of this section describes versions up to 0.3.0.
 
 The extension keeps repository analysis, branch, deployment, and metadata
 caches in the extension background process's memory. It does not persist those
@@ -226,15 +261,16 @@ URL, error, and timestamps. This lets you stop or reopen the preview after the
 panel reloads. It does not include configuration values, the request, or the
 Peephole session.
 
-The production service stores preview job, full-stack preview, queue, cache,
-quota, and artifact authorization metadata in PostgreSQL. It stores generated static artifacts on
-the production host. Temporary source archives, workspaces, containers, and
-network resources are job resources and are cleaned up after execution, with
-ownership-aware recovery for interrupted jobs.
+The former production service stored preview job, full-stack preview, queue,
+cache, quota, and artifact authorization metadata in PostgreSQL, and generated
+static artifacts on its host. Temporary source archives, workspaces,
+containers, and network resources were job resources that the implementation
+cleaned up after execution, with ownership-aware recovery for interrupted jobs.
 
 ## Retention
 
-The implementation provides the following operational expiration boundaries:
+For the former service, the implementation provided the following operational
+expiration boundaries:
 
 - signed OAuth state normally expires after 10 minutes;
 - Peephole access sessions normally expire after 30 minutes;
@@ -248,31 +284,58 @@ The implementation provides the following operational expiration boundaries:
   cleanup grace period.
 
 Expiration controls access and job state, but it is not the same as deletion of
-every database row. The current implementation does not establish an automatic
-deletion schedule for all historical job, cache, quota, and cancelled queue
-records. Those records may remain until operational deletion. Server journal,
-reverse-proxy access-log, backup, and infrastructure-log retention is also not
-defined by the application repository and depends on production operations.
-We will update this policy when a documented deletion schedule is established.
+every database row. The implementation did not establish an automatic deletion
+schedule for all historical job, cache, quota, and cancelled queue records.
+Those records could remain until operational deletion. Server journal,
+reverse-proxy access-log, backup, and infrastructure-log retention was also not
+defined by the application repository and depended on production operations.
+Because the maintainers can no longer access that infrastructure, no deletion
+schedule can be established or confirmed.
+
+## Data held by the former preview service
+
+Versions up to 0.3.0 connected to a hosting account that the maintainers no
+longer have access to. The maintainers therefore cannot inspect, export, or
+delete anything the former service stored. **Whether that data still exists,
+or whether the hosting provider or anyone else has deleted it, has not been
+confirmed, and this policy does not claim either.**
+
+Based on how the service was implemented, the following could have been held:
+
+- the numeric GitHub user ID, in the form `github:<id>`, used as the requester
+  identity of preview jobs and quotas;
+- repository, commit, preview job, and artifact records, including
+  time-limited artifact addresses;
+- a hash of an IP-based scope used for abuse quotas, and IP addresses
+  processed by network infrastructure and logs; and
+- server logs and backups, whose retention was never defined.
+
+According to the implementation, the GitHub OAuth access token was not
+persisted, and values typed into configuration fields were kept in the
+service's memory only and were not written to its database. These statements
+describe the implementation. They are not a verified inventory of what exists.
 
 ## Data sharing and service providers
 
-Peephole uses data only to provide, secure, and operate repository analysis and
-preview features. Data may be processed by:
+Version 0.3.1 and later request public repository data from GitHub directly
+from your browser, so GitHub receives those requests, including your IP
+address, as it would from any browser. They send nothing to a Peephole server.
+
+For versions up to 0.3.0 and the former service, data could be processed by:
 
 - **GitHub**, for OAuth identity verification, public repository API requests,
   and downloading a public commit archive;
 - **package registries and package hosts referenced by the public project**,
-  when the isolated install step downloads dependencies; and
-- **hosting and network infrastructure providers**, currently including AWS,
-  to operate the Peephole API, database, worker, and artifact delivery.
+  when the isolated install step downloaded dependencies; and
+- **hosting and network infrastructure providers**, which included AWS, to
+  operate the Peephole API, database, worker, and artifact delivery.
 
-Repository-controlled install scripts run without extension privileges in an
-isolated sandbox. They can access the public repository files and bounded
-public-Internet egress during installation, so a repository's own script may
-contact an external public service. Peephole blocks sandbox access to host,
-private, link-local, metadata, and other sandbox networks, but it does not
-currently operate an authenticated package proxy.
+Repository-controlled install scripts ran without extension privileges in an
+isolated sandbox. They could access the public repository files and bounded
+public-Internet egress during installation, so a repository's own script could
+contact an external public service. The former service blocked sandbox access
+to host, private, link-local, metadata, and other sandbox networks, but it did
+not operate an authenticated package proxy.
 
 Peephole does not transfer data to advertising platforms or data brokers and
 does not use it for personalized advertising, lending, or credit decisions.
@@ -286,11 +349,12 @@ including the Limited Use requirements.
 
 ## Security
 
-The extension communicates with GitHub and the production Peephole service over
-HTTPS. OAuth uses signed, expiring state and PKCE. The production build runs
-untrusted repository code in a gVisor sandbox with network, memory, time, and
-disk controls. Preview artifacts are served from a separate origin and are not
-given extension privileges.
+The extension communicates with GitHub over HTTPS. Versions up to 0.3.0 also
+communicated with the former Peephole service over HTTPS; that OAuth flow used
+signed, expiring state and PKCE, the former service ran untrusted repository
+code in a gVisor sandbox with network, memory, time, and disk controls, and
+preview artifacts were served from a separate origin without extension
+privileges.
 
 No system can guarantee absolute security. Do not use Peephole with a
 repository that contains confidential information; Peephole is designed only
@@ -298,19 +362,23 @@ for public repositories.
 
 ## Your choices
 
-You can use public repository analysis without connecting a GitHub identity.
-You must explicitly connect GitHub and request a build before Peephole creates
-a preview job. You can disconnect in the extension to remove the local
-Peephole session, or uninstall the extension to remove its browser storage.
-Disconnecting or uninstalling does not immediately delete an already-created
-server job or artifact; its normal expiry still applies.
+You can use public repository analysis without connecting any GitHub identity.
+Version 0.3.1 and later have no sign-in. You can uninstall the extension to
+remove its browser storage.
 
-To ask a privacy question or request deletion of data that can be identified
-and safely verified, open an issue at
+If you used **Connect GitHub** in a version up to 0.3.0, you may have
+authorized the Peephole GitHub App. You can review and revoke that
+authorization yourself in GitHub under Settings → Applications → Authorized
+GitHub Apps. Revoking it, disconnecting in the extension, or uninstalling does
+not delete anything the former service may have kept, and the maintainers
+cannot access it.
+
+To ask a privacy question, open an issue at
 [github.com/The-peephole/peephole/issues](https://github.com/The-peephole/peephole/issues).
 Do not include credentials, session tokens, private information, or database
-connection details in a public issue. We may need a private verification method
-before acting on a deletion request.
+connection details in a public issue. Because the maintainers cannot access
+the former service's data, this policy does not promise that a request to
+delete that data can be carried out or verified.
 
 ## Children's data
 
@@ -320,5 +388,5 @@ not knowingly collect children's personal information.
 ## Changes to this policy
 
 We may update this policy when Peephole's behavior or operational practices
-change. Material changes will be published in this repository with a revised
-effective date.
+change, including if a hosted service is operated again. Material changes will
+be published in this repository with a revised effective date.

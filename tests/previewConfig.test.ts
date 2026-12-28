@@ -30,7 +30,7 @@ describe("isTrustedPreviewArtifactUrl", () => {
   })
 })
 
-const productionDomain = "3.34.33.24.nip.io"
+const productionDomain = "203.0.113.10.nip.io"
 const artifactId = "artifact-12345678-1234-1234-1234-123456789abc"
 const productionHost = `${artifactId}.${productionDomain}`
 
@@ -39,7 +39,7 @@ describe("parsePreviewArtifactBaseDomain", () => {
     expect(parsePreviewArtifactBaseDomain(productionDomain)).toBe(
       productionDomain,
     )
-    expect(parsePreviewArtifactBaseDomain(" 3.34.33.24.NIP.IO ")).toBe(
+    expect(parsePreviewArtifactBaseDomain(" 203.0.113.10.NIP.IO ")).toBe(
       productionDomain,
     )
     expect(parsePreviewArtifactBaseDomain(undefined)).toBeNull()
@@ -49,9 +49,9 @@ describe("parsePreviewArtifactBaseDomain", () => {
     )
   })
   it.each([
-    "https://3.34.33.24.nip.io",
-    "3.34.33.24.nip.io:443",
-    "3.34.33.24.nip.io/path",
+    "https://203.0.113.10.nip.io",
+    "203.0.113.10.nip.io:443",
+    "203.0.113.10.nip.io/path",
     "nip.io?x",
     "nip.io#x",
     "localhost",
@@ -148,7 +148,7 @@ describe("manifest frame sources", () => {
   })
   it("adds only the configured production wildcard", () => {
     expect(getPreviewFrameSrc(productionDomain)).toBe(
-      "frame-src 'self' http://127.0.0.1:* https://*.3.34.33.24.nip.io;",
+      "frame-src 'self' http://127.0.0.1:* https://*.203.0.113.10.nip.io;",
     )
   })
   it("rejects CSP injection", () => {
