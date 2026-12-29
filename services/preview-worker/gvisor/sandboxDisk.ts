@@ -29,6 +29,7 @@ const UNKNOWN_LOCK_STALE_MS = 5 * 60_000
 const BUNDLE_NAME_PATTERN = /^peephole-([a-f\d]{32})$/
 const TEMPORARY_ALLOCATION_NAME_PATTERN =
   /^\.peephole-allocating-([a-f\d]{32})-([a-f\d]{32})$/
+const RETIRED_ALLOCATION_NAME_PATTERN = /^\.peephole-destroying-([a-f\d]{32})$/
 const LOOP_DEVICE_PATTERN = /^\/dev\/loop\d+$/
 const MARKER_NAME = ".peephole-sandbox.json"
 const IMAGE_NAME = "workspace.img"
@@ -467,7 +468,34 @@ export class LoopbackSandboxDiskManager implements SandboxDiskManager {
     const owned = await this.requireOwnedAllocation(allocation.bundleDir)
     assertSameAllocation(owned, allocation)
     await this.cleanupWorkspace(owned)
-    await this.removeDirectory(owned.bundleDir)
+
+    // Retire the bundle atomically under the allocation lock before the slow
+    // recursive removal. Admission and the reaper read every bundle's marker; a
+    // recursive rm deletes the marker while the directory is still listed, which
+    // those readers must treat as a corrupt remnant and fail closed on. Renaming
+    // takes the bundle out of the owned set in one step (its reservation is
+    // released only now, after the image, loop and mount are gone, and its bytes
+    // stay visible to statfs until removed), so no reader can observe a
+    // half-deleted bundle, and a second destroyer of the same bundle fails here
+    // instead of releasing it twice. A real I/O error is still an error.
+    const root = path.dirname(owned.bundleDir)
+    const retired = path.join(
+      root,
+      `.peephole-destroying-${owned.allocationId}`,
+    )
+    await this.withAllocationLock(async () => {
+      const current = await this.requireOwnedAllocation(owned.bundleDir)
+      assertSameAllocation(current, owned)
+      if (await pathExists(retired)) {
+        throw new Error(
+          "Retired allocation path already exists; refusing to replace it.",
+        )
+      }
+      await rename(owned.bundleDir, retired)
+      await this.syncDirectory(root)
+    })
+    await this.removeDirectory(retired)
+    await this.syncDirectory(root)
   }
 
   async recoverAllocationLock(): Promise<void> {
@@ -479,6 +507,10 @@ export class LoopbackSandboxDiskManager implements SandboxDiskManager {
     await this.withAllocationLock(async () => {
       const entries = await readdir(root, { withFileTypes: true })
       for (const entry of entries) {
+        if (RETIRED_ALLOCATION_NAME_PATTERN.test(entry.name)) {
+          await this.removeRetiredAllocation(root, path.join(root, entry.name))
+          continue
+        }
         if (!TEMPORARY_ALLOCATION_NAME_PATTERN.test(entry.name)) continue
         await this.removeTransactionalTemporaryDirectory(
           root,
@@ -486,6 +518,59 @@ export class LoopbackSandboxDiskManager implements SandboxDiskManager {
         )
       }
     })
+  }
+
+  /** Finishes the removal of a bundle retired by destroyAllocation() whose
+   * recursive removal was interrupted or failed. Runs under the allocation lock. */
+  private async removeRetiredAllocation(
+    root: string,
+    candidate: string,
+  ): Promise<void> {
+    const expectedRoot = await realpath(this.bundlesRootDir)
+    if (
+      root !== expectedRoot ||
+      path.dirname(path.resolve(candidate)) !== root
+    ) {
+      throw new Error(
+        "Refusing to remove a retired allocation outside its owned root.",
+      )
+    }
+    const match = RETIRED_ALLOCATION_NAME_PATTERN.exec(path.basename(candidate))
+    if (!match?.[1]) {
+      throw new Error("Retired allocation name is not owned by Peephole.")
+    }
+    const stats = await lstat(candidate)
+    if (!stats.isDirectory() || stats.isSymbolicLink()) {
+      throw new Error(
+        "Peephole-shaped retired allocation is not an ordinary directory.",
+      )
+    }
+    if ((await realpath(candidate)) !== path.resolve(candidate)) {
+      throw new Error("Retired allocation canonical path is unsafe.")
+    }
+    if (await pathExists(path.join(root, `peephole-${match[1]}`))) {
+      throw new Error(
+        "Retired and final allocation paths both exist; refusing guessed cleanup.",
+      )
+    }
+    // destroyAllocation() retires a bundle only after the workspace was
+    // unmounted and its loop detached; prove it again before deleting anything.
+    const mountpoint = path.join(candidate, MOUNTPOINT_NAME)
+    const imagePath = path.join(candidate, IMAGE_NAME)
+    if (await this.readExactMount(mountpoint)) {
+      throw new Error("Refusing to remove a still-mounted retired allocation.")
+    }
+    const mappings = await this.mappingsForImage(
+      await this.listLoopMappings(),
+      imagePath,
+    )
+    if (mappings.length > 0) {
+      throw new Error(
+        "Refusing to remove a retired allocation with an attached loop device.",
+      )
+    }
+    await this.removeDirectory(candidate)
+    await this.syncDirectory(root)
   }
 
   private async removeTransactionalTemporaryDirectory(
