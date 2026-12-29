@@ -1,7 +1,7 @@
 # P2B — `cp -a` rootfs copy: contract differences, validation and measured effect
 
 Status: implemented on a branch, **not merged**. Everything below marked
-**[measured]** comes from the runs listed in section 6 on one local WSL2 host
+**[measured]** comes from the runs described in sections 4–6 on one local WSL2 host
 (8 vCPU / 10 GB, ext4 on a virtual disk); **[projected]** values are labelled and
 were not measured. None of this is a product-wide or cloud performance claim.
 
@@ -135,7 +135,7 @@ such bursts; **this was not measured**.
 
 `CachedBaseRootfsSize` (branch `perf/p2b-size-cache`) caches the admission size per
 image identity. At W1 the pre-allocation step fell from ≈ 1 000 ms to **14 ms**
-(allocate 1.6 → 0.67 s, one condition, indicative). **In 3 of 3 invocations at W3 the
+(allocate 1.6 → 0.67 s, one condition, indicative). **In 4 of 4 invocations at W3 (3 chain runs + 1 diagnostic rerun) one
 second-wave job failed after ≈ 0.1 s with `RUNNER_UNAVAILABLE`** (A1, same cell: 0 of
 3), and the harness guard stopped the run, so the protocol's three independent runs
 were not obtained and the effect is **unconfirmed**.
