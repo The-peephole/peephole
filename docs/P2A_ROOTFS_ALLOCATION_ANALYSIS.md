@@ -234,3 +234,29 @@ without reflink (reflink is therefore untested beyond "unsupported"); overlay /
 bind-ro behaviour under a production reaper, accounting and concurrent
 mount-namespace capture was not exercised; no end-to-end job with a candidate; 2 repetitions
 per cell and 3 runs (n = 6) so no percentiles; the S4 wording problem above.
+
+## 5. Decision of the maintainer (post-hoc, recorded after the results of section 4)
+
+Date: 2026-12-29, after the measurements and the outcome of section 4.4 were
+known. **Sections 3 and 4 are preserved unchanged**: the registered outcome under
+S4 ("equals the current copy's") remains **"no recommendation"**, and the raw data
+of the failed gate stays in the evidence folder.
+
+1. **A follow-up criterion S4′ replaces S4 for the implementation phase only.** S4′:
+   *the copy of the trusted base rootfs satisfies the intended security and
+   filesystem contract of that base* — file types, modes (including setuid /
+   setgid / sticky bits), numeric owner and group, symbolic-link targets, hard-link
+   structure, extended attributes / ACLs (when present) and contents equal those of
+   the base image; the top-level `dev` entry is omitted; `/workspace` (root, 0755)
+   is added; timestamps are not part of the contract. This is a **post-hoc
+   decision**; it is not retroactively applied to section 4 and does not turn any
+   registered result into a pass.
+2. **First implementation candidate: `cp -a` run as a separate process**, keeping the
+   per-job private copy (no shared rootfs, no new per-job mount, no change of the
+   isolation model).
+3. Overlay and read-only bind remain **follow-up candidates** (shared-base models;
+   not to be introduced now).
+4. Constraints for the implementation: no weakening of isolation, no shared
+   rootfs, no concurrency-policy change, no change of the baselines, no relaxed
+   guards; the directory-size optimisation is a **separate change** whose effect is
+   measured separately; PoC numbers are not product-wide gains.
