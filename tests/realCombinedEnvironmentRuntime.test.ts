@@ -77,6 +77,7 @@ import {
   combinedResult,
   preflightCombinedHost,
   requireCombined,
+  runscListProvesNoContainers,
   safeDiagnostic,
   takeCombinedParent,
   validatePostgresLogging,
@@ -668,10 +669,7 @@ describe.skipIf(!combinedSuiteEnabled(process.env))(
               { timeoutMs: 10_000 },
             )
             requireCombined(
-              containers.exitCode === 0 &&
-                !containers.timedOut &&
-                Array.isArray(JSON.parse(containers.stdout)) &&
-                JSON.parse(containers.stdout).length === 0,
+              runscListProvesNoContainers(containers),
               "RECLAMATION_FAILED",
             )
             for (const root of [
