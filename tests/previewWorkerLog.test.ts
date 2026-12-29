@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vitest"
+import { describe, expect, it } from "vitest"
 
 import {
   WORKER_LOG_SCHEMA,
@@ -116,16 +116,42 @@ describe("workerLog", () => {
     expect(logger.jobCompleted(0).event).toBe("job_completed")
   })
 
-  it("swallows a rejecting sink", async () => {
-    const sink = vi.fn(() => Promise.reject(new Error("boom")))
-    const logger = createWorkerJobLogger("job-1", {
-      sink: sink as unknown as (event: WorkerLogEvent) => void,
-      now: () => 0,
-    })
-    expect(() => logger.jobCompleted(0)).not.toThrow()
-    await Promise.resolve()
-    await Promise.resolve()
-    expect(sink).toHaveBeenCalledTimes(1)
+  it("swallows a rejecting sink without an unhandled rejection", async () => {
+    const unhandled: unknown[] = []
+    const record = (reason: unknown) => {
+      unhandled.push(reason)
+    }
+    process.on("unhandledRejection", record)
+    try {
+      // A plain function, not vi.fn: a spy attaches its own handler to the
+      // returned promise, which would hide exactly what this test looks for.
+      let calls = 0
+      const sink = () => {
+        calls += 1
+        return Promise.reject(new Error("boom"))
+      }
+      const logger = createWorkerJobLogger("job-1", {
+        sink: sink as unknown as (event: WorkerLogEvent) => void,
+        now: () => 0,
+      })
+      expect(() => logger.jobCompleted(0)).not.toThrow()
+      // Node reports an unhandled rejection after the microtask queue drains,
+      // so wait for a macrotask before looking.
+      await new Promise((resolve) => setTimeout(resolve, 20))
+      expect(calls).toBe(1)
+      expect(unhandled).toEqual([])
+    } finally {
+      process.off("unhandledRejection", record)
+    }
+  })
+
+  it("reads a rising clock once per duration", () => {
+    const { events, logger } = setup([10, 25, 40.4])
+    const startedAt = logger.now()
+    logger.sandboxAllocated(startedAt)
+    logger.jobCompleted(startedAt)
+    expect(startedAt).toBe(10)
+    expect(events.map((event) => event.durationMs)).toEqual([15, 30])
   })
 
   it("emits nothing without a sink", () => {
