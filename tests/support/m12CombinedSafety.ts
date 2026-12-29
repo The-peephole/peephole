@@ -495,6 +495,30 @@ export async function attemptCombinedCleanup(
   return clean
 }
 
+/**
+ * True only for a successful, non-timed-out `runsc list --format=json` that
+ * proves the root holds no containers. Some real runsc versions (observed on
+ * release-20261228.0) encode an empty Go slice as JSON `null`; that is the
+ * only non-array shape accepted, exactly like GVisorOrphanReaper. A command
+ * failure, timeout, malformed JSON, any other shape, or a non-empty array is
+ * NOT proof of reclamation.
+ */
+export function runscListProvesNoContainers(result: {
+  exitCode: number | null
+  timedOut: boolean
+  stdout: string
+}): boolean {
+  if (result.exitCode !== 0 || result.timedOut) return false
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(result.stdout)
+  } catch {
+    return false
+  }
+  if (parsed === null) return true
+  return Array.isArray(parsed) && parsed.length === 0
+}
+
 /** FakeFullStackPreviewStore models atomic row+queue insertion, so its
  * separate FakeFullStackPreviewQueue is intentionally not enqueued. Read
  * the actual test-store queue identity and derive its authoritative payload. */
