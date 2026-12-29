@@ -24,7 +24,7 @@ still retained as a soft limit, but it is no longer the security boundary.
 | `/dev` | gVisor device filesystem | root-owned mode `0755`; sandbox uid cannot create regular files |
 | `/dev/shm` | separate gVisor tmpfs | 16 MiB byte hard capacity, `nosuid,nodev,noexec` |
 | `/dev/mqueue` | masked path | unavailable as a writable storage-like subtree |
-| Copied base rootfs | per-allocation host directory | OCI root is read-only |
+| Copied base rootfs | per-allocation host directory, private `cp -a` copy | OCI root is read-only |
 | `/etc/resolv.conf` | host bind mount | read-only |
 | `/sys` | virtual sysfs | read-only |
 | `/proc` | virtual procfs | gVisor-managed |
@@ -38,6 +38,32 @@ The ext4 mount root is owned by uid/gid 65534 with mode `0700`. World-writable
 runsc/loop setup and can extract files into the uid-owned mount. The workspace
 mount is `nodev,nosuid`, but intentionally not `noexec` because npm-installed
 native executables must run from `node_modules`.
+
+## How the per-job rootfs copy is made
+
+Each allocation still gets its **own private copy** of the trusted base rootfs
+(no shared rootfs, no extra mount). The copy is made by `cp -a -t <rootfs> --
+<absolute top-level entries>` in a **separate process** (`CpArchiveRootfsCopier`,
+`services/preview-worker/gvisor/rootfsCopy.ts`) instead of the in-process
+`fs.cp`:
+
+* no shell; every source is an absolute path after `--`, so no entry name can be
+  read as an option; the top-level `dev` entry is omitted (runsc supplies `/dev`);
+* the copy reproduces the base image's contract: file types and modes (including
+  setuid / setgid / sticky bits), numeric owner and group of files **and
+  directories**, extended attributes / ACLs, hard links, symbolic links verbatim,
+  special files and sparse files. (`fs.cp` lost directory ownership, extended
+  attributes, hard links and sparseness, failed on FIFOs and sockets, and turned a
+  device node into an empty regular file; the base image has none of the last
+  three outside `/dev`.)
+* the copy root gets the base root's mode and owner; the copy must contain exactly
+  the base's top-level entries (minus `dev`) or it is rejected;
+* a failure, timeout (default 120 s) or cancellation removes the partial copy before
+  the error propagates, and the provisioner then destroys the whole allocation;
+* `allocate()` has no `AbortSignal` today, so cancellation is bounded by the timeout.
+
+The admission size of the base image (`directoryLogicalBytes`) and the reservation
+formula below are unchanged: each job still holds a private copy.
 
 ## Why loop-backed ext4
 
