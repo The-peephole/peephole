@@ -10,6 +10,17 @@ export type WorkerLogEventName =
   | "job_completed"
   | "job_failed"
   | "cleanup_finished"
+  | "lease_acquired"
+  | "lease_renewed"
+  | "lease_finished"
+
+export type WorkerLogRenewOutcome = "ok" | "lost" | "error"
+export type WorkerLogLeaseOutcome =
+  | "acknowledged"
+  | "acknowledge_lost"
+  | "released"
+  | "release_lost"
+  | "release_failed"
 
 export type WorkerLogPhase = "fetch" | "install" | "build" | "publish"
 export type WorkerLogOutcome = "ok" | "failed"
@@ -26,6 +37,11 @@ export interface WorkerLogEvent {
   outcome?: WorkerLogOutcome
   durationMs?: number
   errorCode?: PreviewJobErrorCode | "UNKNOWN"
+  attempt?: number
+  recovered?: boolean
+  abandon?: boolean
+  renewOutcome?: WorkerLogRenewOutcome
+  leaseOutcome?: WorkerLogLeaseOutcome
 }
 
 export interface WorkerLogOptions {
@@ -72,11 +88,32 @@ export function createWorkerJobLogger(
   const sink = options.sink
   const clock = options.now ?? (() => performance.now())
 
-  const now = (): number => clock()
+  let lastFinite = 0
+  const now = (): number => {
+    try {
+      const value: unknown = clock()
+      if (typeof value === "number" && Number.isFinite(value)) {
+        lastFinite = value
+      }
+    } catch {
+      // a failing clock must never affect the caller
+    }
+    return lastFinite
+  }
 
   const duration = (startedAt: number): number => {
     const value = Math.round(now() - startedAt)
     return Number.isFinite(value) ? Math.max(0, value) : 0
+  }
+
+  const setAttempt = (event: WorkerLogEvent, attempt: number): void => {
+    if (
+      typeof attempt === "number" &&
+      Number.isSafeInteger(attempt) &&
+      attempt > 0
+    ) {
+      event.attempt = attempt
+    }
   }
 
   const emit = (event: WorkerLogEvent): WorkerLogEvent => {
@@ -157,6 +194,38 @@ export function createWorkerJobLogger(
     ): WorkerLogEvent {
       const event = base("cleanup_finished")
       event.outcome = outcome
+      event.durationMs = duration(startedAt)
+      return emit(event)
+    },
+    leaseAcquired(
+      attempt: number,
+      recovered: boolean,
+      abandon: boolean,
+    ): WorkerLogEvent {
+      const event = base("lease_acquired")
+      setAttempt(event, attempt)
+      event.recovered = recovered === true
+      event.abandon = abandon === true
+      return emit(event)
+    },
+    leaseRenewed(
+      outcome: WorkerLogRenewOutcome,
+      attempt: number,
+    ): WorkerLogEvent {
+      const event = base("lease_renewed")
+      event.renewOutcome =
+        outcome === "ok" || outcome === "lost" ? outcome : "error"
+      setAttempt(event, attempt)
+      return emit(event)
+    },
+    leaseFinished(
+      outcome: WorkerLogLeaseOutcome,
+      startedAt: number,
+      attempt: number,
+    ): WorkerLogEvent {
+      const event = base("lease_finished")
+      event.leaseOutcome = outcome
+      setAttempt(event, attempt)
       event.durationMs = duration(startedAt)
       return emit(event)
     },

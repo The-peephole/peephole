@@ -4,6 +4,8 @@ import type {
 } from "../preview-api/ports"
 import type { QueuedPreviewJob } from "../../types/preview"
 import type { PreviewJobRunOptions } from "./worker"
+import { createWorkerJobLogger } from "./workerLog"
+import type { WorkerLogEvent, WorkerLogLeaseOutcome } from "./workerLog"
 
 export interface PreviewJobExecutor {
   run(job: QueuedPreviewJob, options?: PreviewJobRunOptions): Promise<void>
@@ -18,6 +20,8 @@ export interface PreviewWorkerLoopOptions {
   now?: () => Date
   wait?: (milliseconds: number, signal: AbortSignal) => Promise<void>
   onError?: (error: unknown) => void
+  log?: (event: WorkerLogEvent) => void
+  monotonicNow?: () => number
 }
 
 const DEFAULT_LEASE_MS = 210_000
@@ -41,6 +45,8 @@ export class PreviewWorkerLoop {
     signal: AbortSignal,
   ) => Promise<void>
   private readonly onError: (error: unknown) => void
+  private readonly log: ((event: WorkerLogEvent) => void) | undefined
+  private readonly monotonicNow: (() => number) | undefined
 
   constructor(
     private readonly queue: PreviewQueueConsumer,
@@ -75,6 +81,8 @@ export class PreviewWorkerLoop {
     this.now = options.now ?? (() => new Date())
     this.wait = options.wait ?? waitForAbortableDelay
     this.onError = options.onError ?? (() => undefined)
+    this.log = options.log
+    this.monotonicNow = options.monotonicNow
   }
 
   /** Returns true when a queue item was leased, including a released retry. */
@@ -123,18 +131,25 @@ export class PreviewWorkerLoop {
     let stopped = false
     let timer: ReturnType<typeof setTimeout> | undefined
     let renewal: Promise<void> | undefined
+    const logger = createWorkerJobLogger(lease.job.jobId, {
+      sink: this.log,
+      now: this.monotonicNow,
+    })
+    const leaseStartedAt = logger.now()
+    const recovered = lease.attempts > 1
+    const abandon = lease.attempts > this.maxAttempts
     const renew = async () => {
       try {
-        if (
-          !(await this.queue.renew(
-            lease.job.jobId,
-            this.workerId,
-            lease.attempts,
-            this.leaseMs,
-          ))
+        const renewed = await this.queue.renew(
+          lease.job.jobId,
+          this.workerId,
+          lease.attempts,
+          this.leaseMs,
         )
-          controller.abort()
+        logger.leaseRenewed(renewed ? "ok" : "lost", lease.attempts)
+        if (!renewed) controller.abort()
       } catch (error) {
+        logger.leaseRenewed("error", lease.attempts)
         this.onError(error)
         controller.abort()
       }
@@ -151,23 +166,40 @@ export class PreviewWorkerLoop {
     }
     schedule()
     try {
+      logger.leaseAcquired(lease.attempts, recovered, abandon)
       await this.worker.run(lease.job, {
         signal,
-        recovered: lease.attempts > 1,
-        abandon: lease.attempts > this.maxAttempts,
+        recovered,
+        abandon,
       })
-      await this.queue.acknowledge(
+      const acknowledged = await this.queue.acknowledge(
         lease.job.jobId,
         this.workerId,
         lease.attempts,
       )
+      logger.leaseFinished(
+        acknowledged ? "acknowledged" : "acknowledge_lost",
+        leaseStartedAt,
+        lease.attempts,
+      )
     } catch (error) {
       const availableAt = new Date(this.now().getTime() + this.retryDelayMs)
-      await this.queue
-        .release(lease.job.jobId, this.workerId, availableAt, lease.attempts)
-        .catch((releaseError) => {
-          this.onError(releaseError)
-        })
+      const releasing = this.queue.release(
+        lease.job.jobId,
+        this.workerId,
+        availableAt,
+        lease.attempts,
+      )
+      let outcome: WorkerLogLeaseOutcome
+      try {
+        outcome = (await releasing) ? "released" : "release_lost"
+      } catch (releaseError) {
+        outcome = "release_failed"
+        logger.leaseFinished(outcome, leaseStartedAt, lease.attempts)
+        this.onError(releaseError)
+        throw error
+      }
+      logger.leaseFinished(outcome, leaseStartedAt, lease.attempts)
       throw error
     } finally {
       stopped = true
