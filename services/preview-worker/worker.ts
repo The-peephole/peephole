@@ -20,8 +20,17 @@ import type {
   SandboxProvisioner,
   SourceArchiveFetcher,
 } from "./ports"
+import {
+  createWorkerJobLogger,
+  type WorkerLogEvent,
+  type WorkerLogPhase,
+} from "./workerLog"
+
+type WorkerJobLogger = ReturnType<typeof createWorkerJobLogger>
 
 export interface PreviewJobWorkerOptions {
+  log?: (event: WorkerLogEvent) => void
+  monotonicNow?: () => number
   archiveLimits?: ArchiveLimits
   outputLimits?: OutputLimits
   cancellationPollMs?: number
@@ -33,6 +42,7 @@ export interface PreviewJobRunOptions {
   signal?: AbortSignal
   recovered?: boolean
   abandon?: boolean
+  queueWaitMs?: number
 }
 
 export class PreviewJobWorker {
@@ -66,6 +76,12 @@ export class PreviewJobWorker {
       ))
     )
       return
+    const log = createWorkerJobLogger(queued.jobId, {
+      sink: this.options.log,
+      now: this.options.monotonicNow,
+    })
+    log.jobStarted(options.queueWaitMs)
+    const startedAt = log.now()
     let workspace: PreviewWorkspace | undefined
     const controller = new AbortController()
     const signal = options.signal
@@ -105,31 +121,43 @@ export class PreviewJobWorker {
       // An identical build may have finished since this job was admitted as a miss;
       // reuse it before spending a sandbox, rootfs copy, install and build.
       signal.throwIfAborted() // a lost lease must not complete anything
-      if (await this.controlPlane.completeFromCache(queued.jobId)) return
+      const reused = await this.controlPlane.completeFromCache(queued.jobId)
+      log.cacheRecheck(reused ? "reused" : "miss")
+      if (reused) {
+        log.jobCompleted(startedAt)
+        return
+      }
       signal.throwIfAborted()
       // Cancelled or expired jobs must not cost a sandbox: isWorkerJobActive also applies
       // the job deadline, which startWorkerJob does not.
       if (!(await this.controlPlane.isWorkerJobActive(queued.jobId))) return
+      const allocationStartedAt = log.now()
       workspace = await this.sandbox.allocate(queued.jobId)
+      log.sandboxAllocated(allocationStartedAt)
       signal.throwIfAborted()
-      await this.runPipeline({ ...queued, plan }, workspace, signal)
-    } catch (error) {
-      // Propagate persistence failures to the queue so they are retried, never silently acknowledged.
-      await this.controlPlane.failWorkerJob(
-        queued.jobId,
-        timedOut
-          ? "RUNNER_TIMEOUT"
-          : signal.aborted
-            ? "RUNNER_UNAVAILABLE"
-            : phaseErrorCode(error),
+      await this.runPipeline(
+        { ...queued, plan },
+        workspace,
+        signal,
+        log,
+        startedAt,
       )
+    } catch (error) {
+      const code: PreviewJobErrorCode = timedOut
+        ? "RUNNER_TIMEOUT"
+        : signal.aborted
+          ? "RUNNER_UNAVAILABLE"
+          : phaseErrorCode(error)
+      log.jobFailed(code, startedAt)
+      // Propagate persistence failures to the queue so they are retried, never silently acknowledged.
+      await this.controlPlane.failWorkerJob(queued.jobId, code)
     } finally {
       stopped = true
       clearTimeout(timeout)
       clearTimeout(poll)
       await checking
       try {
-        await workspace?.destroy()
+        if (workspace) await destroyWorkspace(workspace, log)
       } finally {
         await this.options.cleanup?.(queued)
       }
@@ -140,48 +168,89 @@ export class PreviewJobWorker {
     queued: QueuedPreviewJob,
     workspace: PreviewWorkspace,
     signal: AbortSignal,
+    log: WorkerJobLogger,
+    startedAt: number,
   ): Promise<void> {
     const { jobId, plan } = queued
+    const timed = async <T>(
+      phase: WorkerLogPhase,
+      action: () => Promise<T>,
+    ): Promise<T> => {
+      const phaseStartedAt = log.now()
+      let result: T
+      try {
+        result = await action()
+      } catch (error) {
+        log.phaseFinished(phase, "failed", phaseStartedAt)
+        throw error
+      }
+      log.phaseFinished(phase, "ok", phaseStartedAt)
+      return result
+    }
 
     signal.throwIfAborted()
-    const archive = await runPhase("FETCH_FAILED", () =>
-      this.archiveFetcher.fetch(queued.repository, signal),
-    )
-    runPhaseSync("FETCH_FAILED", () =>
-      validateFetchedArchive(archive, this.archiveLimits),
-    )
+    const archive = await timed("fetch", async () => {
+      const fetched = await runPhase("FETCH_FAILED", () =>
+        this.archiveFetcher.fetch(queued.repository, signal),
+      )
+      runPhaseSync("FETCH_FAILED", () =>
+        validateFetchedArchive(fetched, this.archiveLimits),
+      )
+      return fetched
+    })
 
     if (plan.installCommand) {
       signal.throwIfAborted()
       await this.controlPlane.markPhase(jobId, "installing")
-      await runPhase("INSTALL_FAILED", () =>
-        this.installer.install(workspace, archive, plan, signal),
+      await timed("install", () =>
+        runPhase("INSTALL_FAILED", () =>
+          this.installer.install(workspace, archive, plan, signal),
+        ),
       )
     }
 
     if (plan.buildCommand) {
       signal.throwIfAborted()
       await this.controlPlane.markPhase(jobId, "building")
-      await runPhase("BUILD_FAILED", () =>
-        this.builder.build(workspace, plan, signal),
+      await timed("build", () =>
+        runPhase("BUILD_FAILED", () =>
+          this.builder.build(workspace, plan, signal),
+        ),
       )
     }
 
     signal.throwIfAborted()
     await this.controlPlane.markPhase(jobId, "publishing")
-    const output = await runPhase("PUBLISH_FAILED", () =>
-      this.outputResolver.resolve(workspace, plan, signal),
-    )
-    runPhaseSync("PUBLISH_FAILED", () =>
-      validateResolvedOutput(output, this.outputLimits),
-    )
-    const published = await runPhase("PUBLISH_FAILED", () =>
-      this.publisher.publish(jobId, output, signal),
-    )
+    const published = await timed("publish", async () => {
+      const output = await runPhase("PUBLISH_FAILED", () =>
+        this.outputResolver.resolve(workspace, plan, signal),
+      )
+      runPhaseSync("PUBLISH_FAILED", () =>
+        validateResolvedOutput(output, this.outputLimits),
+      )
+      return runPhase("PUBLISH_FAILED", () =>
+        this.publisher.publish(jobId, output, signal),
+      )
+    })
 
     signal.throwIfAborted()
     await this.controlPlane.complete(jobId, published.artifactId)
+    log.jobCompleted(startedAt)
   }
+}
+
+async function destroyWorkspace(
+  workspace: PreviewWorkspace,
+  log: WorkerJobLogger,
+): Promise<void> {
+  const cleanupStartedAt = log.now()
+  try {
+    await workspace.destroy()
+  } catch (error) {
+    log.cleanupFinished("failed", cleanupStartedAt)
+    throw error
+  }
+  log.cleanupFinished("ok", cleanupStartedAt)
 }
 
 function sameRepository(
