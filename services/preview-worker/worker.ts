@@ -102,6 +102,10 @@ export class PreviewJobWorker {
       if (!sameRepository(queued.repository, plan.repository)) {
         throw new Error("Queued repository and build plan do not match.")
       }
+      // An identical build may have finished since this job was admitted as a miss;
+      // reuse it before spending a sandbox, rootfs copy, install and build.
+      if (await this.controlPlane.completeFromCache(queued.jobId)) return
+      signal.throwIfAborted()
       workspace = await this.sandbox.allocate(queued.jobId)
       signal.throwIfAborted()
       await this.runPipeline({ ...queued, plan }, workspace, signal)

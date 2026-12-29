@@ -7,6 +7,7 @@ import type {
   CreatePreviewJobRequest,
   PreviewJob,
   PreviewJobErrorCode,
+  PreviewArtifactReference,
   PreviewJobStatus,
   PreviewRequester,
   PreviewRepositoryRef,
@@ -351,6 +352,56 @@ export class PreviewControlPlane {
       return transition(job, "fetching", this.now())
     })
     return started
+  }
+
+  /**
+   * Worker-only, called after startWorkerJob() and before any sandbox exists: another
+   * request with the identical build plan may have completed since this job was admitted
+   * as a cache miss. If a valid cached artifact exists, finish THIS job (same id, same
+   * owner) from it, signing the artifact for this job exactly as admission does for a hit.
+   *
+   * Returns true only when the job is now `ready`. Every uncertainty falls back to a real
+   * build (false): no cache entry, an expired one, or an artifact that cannot be signed
+   * (e.g. its directory is gone). A job that was cancelled or expired in the meantime is
+   * left as it is and reported as not completed. Persistence errors propagate so the
+   * queue retries. The cache entry itself is never written or extended here.
+   */
+  async completeFromCache(jobId: string): Promise<boolean> {
+    const current = await this.store.get(jobId)
+    if (current?.status !== "fetching") return false
+
+    const now = this.now()
+    let cached: { artifactId: string; expiresAt: Date } | null
+    let artifact: PreviewArtifactReference
+    let expiresAt: Date
+    try {
+      cached = await this.artifactCache.get(current.cacheKey, now)
+      if (!cached) return false
+      expiresAt = earlierDate(
+        cached.expiresAt,
+        new Date(now.getTime() + this.artifactTtlMs),
+      )
+      if (expiresAt.getTime() <= now.getTime()) return false
+      artifact = await this.artifactSigner.sign(
+        cached.artifactId,
+        current.id,
+        expiresAt,
+      )
+    } catch {
+      return false
+    }
+
+    let completed = false
+    await this.store.update(jobId, (job) => {
+      if (job.status !== "fetching") return job
+      completed = true
+      return {
+        ...transition(job, "ready", this.now()),
+        artifact,
+        expiresAt: expiresAt.toISOString(),
+      }
+    })
+    return completed
   }
 
   /** Poll persistent state so cancellation also works across API/worker processes. */
