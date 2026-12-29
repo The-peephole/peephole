@@ -208,9 +208,14 @@ let latestPgMs = 0
 let pgFailures = 0
 let abortReason: string | null = null
 const samples: HostSample[] = []
-function takeSample(): HostSample {
+/** Returns null for a timer catch-up callback (< 100 ms after the previous
+ * sample): rates over such a tiny interval are meaningless (a blocked event
+ * loop fires queued timers back to back). The counters are not advanced, so
+ * the next sample covers the whole gap. */
+function takeSample(): HostSample | null {
   const cur = rawCounters()
-  const dt = Math.max(1, cur.t - prevRaw.t) / 1000
+  if (cur.t - prevRaw.t < 100) return null
+  const dt = (cur.t - prevRaw.t) / 1000
   const d = cur.cpu.map((v, i) => v - (prevRaw.cpu[i] ?? 0))
   const total = Math.max(
     1,
@@ -503,6 +508,7 @@ async function main(): Promise<void> {
   let tick = 0
   const sampler = setInterval(() => {
     const s = takeSample()
+    if (!s) return
     if (tick++ % 4 === 0) slowProbe(s)
     else {
       const last = samples[samples.length - 1]
