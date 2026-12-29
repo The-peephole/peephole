@@ -13,6 +13,7 @@
  * See docs/P1B_BOTTLENECK_ANALYSIS.md. Requires root on a dedicated test host.
  */
 import { execFileSync } from "node:child_process"
+import { createHash } from "node:crypto"
 import { AsyncLocalStorage } from "node:async_hooks"
 import {
   appendFileSync,
@@ -273,7 +274,7 @@ function slowProbe(s: HostSample): void {
   let mem = 0
   let count = 0
   for (const dir of readdirSync("/sys/fs/cgroup"))
-    if (/^[0-9a-f]{32}$/.test(dir))
+    if (/^peephole-[0-9a-f]{32}-[0-9a-f]{8}$/.test(dir))
       try {
         mem +=
           Number(readFileSync(`/sys/fs/cgroup/${dir}/memory.current`, "utf8")) /
@@ -378,6 +379,27 @@ const quantiles = (xs: number[]): number[] => {
   return a.length
     ? [a[0] ?? 0, a[Math.floor(a.length / 2)] ?? 0, a[a.length - 1] ?? 0]
     : []
+}
+
+/** sha256 over the sorted (relative path, file sha256) list of a published artifact. */
+function artifactDigest(dir: string): string {
+  const entries: string[] = []
+  const walk = (current: string): void => {
+    for (const d of readdirSync(current, { withFileTypes: true })) {
+      const full = path.join(current, d.name)
+      if (d.isDirectory()) walk(full)
+      else if (d.isFile())
+        entries.push(
+          `${path.relative(dir, full)}:${createHash("sha256").update(readFileSync(full)).digest("hex")}`,
+        )
+    }
+  }
+  try {
+    walk(dir)
+  } catch {
+    return "UNREADABLE"
+  }
+  return createHash("sha256").update(entries.sort().join("\n")).digest("hex")
 }
 
 function residueNow(): Record<string, unknown> {
@@ -745,6 +767,18 @@ async function main(): Promise<void> {
             cacheStatus: created.job.cacheStatus,
             admissionMs: tCreated - tReq,
             queueMs: first === undefined ? null : first - tCreated,
+            artifactDigest:
+              job.status === "ready"
+                ? artifactDigest(
+                    path.join(
+                      PARENT,
+                      "artifacts",
+                      /artifacts\/([^/]+)\//.exec(
+                        job.artifact?.url ?? "",
+                      )?.[1] ?? "-",
+                    ),
+                  )
+                : null,
             e2eMs: Date.now() - tReq,
             phase: Object.fromEntries(
               Object.entries(seen).map(([k, v]) => [k, v - tReq]),
@@ -782,6 +816,9 @@ async function main(): Promise<void> {
           diskW: avg((x) => x.diskWriteMBs),
           diskUtil: avg((x) => x.diskUtil),
           netRx: avg((x) => x.netRxMBs),
+          nodeCores: avg((x) => x.nodeCores),
+          nodeMain: avg((x) => x.nodeMainCores),
+          nodeBusyThreads: avg((x) => x.nodeBusyThreads),
         }
       }
       const hostBySeg = Object.fromEntries(
