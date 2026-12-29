@@ -70,8 +70,9 @@ finished.
    job `fetching → ready` with the artifact signed for *this* job id and `expiresAt = earlier(cache expiry,
    now + artifactTtl)` (same rule as admission). Signing failure (artifact directory gone) falls through to a
    normal build. No sandbox, no rootfs copy, no install, no build.
-2. In `complete()`, put the cache entry **before** marking the job ready (the artifact is already published),
-   closing the window in which a finished build is invisible to the cache. A failed `put` must not fail the job.
+2. *(Superseded by the implementation: the order in `complete()` was left unchanged. Registering the cache entry
+   before `ready` would let a job cancelled or expired while publishing register an entry, to close a window of a
+   few milliseconds that only costs one redundant build.)*
 3. Nothing else changes: ownership, quota (still spent at admission), idempotency and cancellation are untouched
    because every requester still has its own job.
 
