@@ -2,6 +2,7 @@ import { execFileSync } from "node:child_process"
 import { createHash } from "node:crypto"
 import {
   chmod,
+  chown,
   link,
   lstat,
   mkdir,
@@ -499,6 +500,61 @@ describe.skipIf(process.platform !== "linux")(
       ).rejects.toBeInstanceOf(RootfsCopyError)
       await expect(lstat(destination)).rejects.toThrow()
       await chmod(path.join(tree, "d", "secret"), 0o600)
+    })
+  },
+)
+
+// Properties the previous in-process fs.cp copy lost; they need root to create.
+describe.skipIf(process.platform !== "linux" || process.getuid?.() !== 0)(
+  "CpArchiveRootfsCopier with the real cp -a as root (ownership, devices, sparse files)",
+  () => {
+    it("preserves directory and file ownership, device nodes, sparse files and timestamps", async () => {
+      const tree = path.join(temp, "tree-root")
+      await mkdir(path.join(tree, "var", "local"), { recursive: true })
+      await mkdir(path.join(tree, "var", "apt-partial"))
+      await chown(path.join(tree, "var", "local"), 0, 50)
+      await chmod(path.join(tree, "var", "local"), 0o2775)
+      await chown(path.join(tree, "var", "apt-partial"), 42, 0)
+      await chmod(path.join(tree, "var", "apt-partial"), 0o700)
+      await writeFile(path.join(tree, "var", "owned"), "x")
+      await chown(path.join(tree, "var", "owned"), 42, 7)
+      execFileSync("mknod", [
+        path.join(tree, "var", "null-node"),
+        "c",
+        "1",
+        "3",
+      ])
+      const sparse = path.join(tree, "var", "sparse")
+      execFileSync("truncate", ["-s", "20M", sparse])
+      const destination = path.join(work, "rootfs")
+      await new CpArchiveRootfsCopier({
+        processRunner: new NodeProcessRunner(),
+      }).copy(tree, destination)
+
+      const owner = async (p: string): Promise<string> => {
+        const st = await lstat(p)
+        return `${String(st.uid)}:${String(st.gid)} ${(st.mode & 0o7777).toString(8)}`
+      }
+      expect(await owner(path.join(destination, "var", "local"))).toBe(
+        "0:50 2775",
+      )
+      expect(await owner(path.join(destination, "var", "apt-partial"))).toBe(
+        "42:0 700",
+      )
+      expect(await owner(path.join(destination, "var", "owned"))).toBe(
+        await owner(path.join(tree, "var", "owned")),
+      )
+      const node = await lstat(path.join(destination, "var", "null-node"))
+      expect(node.isCharacterDevice()).toBe(true)
+      expect(node.rdev).toBe(
+        (await lstat(path.join(tree, "var", "null-node"))).rdev,
+      )
+      const copiedSparse = await lstat(path.join(destination, "var", "sparse"))
+      expect(copiedSparse.size).toBe(20 * 1024 * 1024)
+      expect(copiedSparse.blocks * 512).toBeLessThan(1024 * 1024) // holes kept, not 20 MiB of zeros
+      expect((await lstat(path.join(destination, "var"))).mtimeMs).toBe(
+        (await lstat(path.join(tree, "var"))).mtimeMs,
+      )
     })
   },
 )
