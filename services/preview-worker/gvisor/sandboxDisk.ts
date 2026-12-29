@@ -196,9 +196,7 @@ export class LoopbackSandboxDiskManager implements SandboxDiskManager {
     this.statFilesystem = options.statFilesystem ?? statfs
     this.chownPath = options.chownPath ?? chown
     this.syncDirectory = options.syncDirectory ?? fsyncDirectory
-    this.removeDirectory =
-      options.removeDirectory ??
-      ((candidate) => rm(candidate, { recursive: true, force: false }))
+    this.removeDirectory = options.removeDirectory ?? removeDirectoryRecursively
   }
 
   async createAllocation(
@@ -1043,6 +1041,13 @@ function isLockOwner(value: unknown): value is AllocationLockOwner {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null
+}
+
+/** Production removal of a retired bundle (exported so tests can pause it half-way). */
+export async function removeDirectoryRecursively(
+  candidate: string,
+): Promise<void> {
+  await rm(candidate, { recursive: true, force: false })
 }
 
 async function assertOrdinaryPath(

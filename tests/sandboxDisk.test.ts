@@ -19,6 +19,7 @@ import type {
 import {
   LoopbackSandboxDiskManager,
   MIN_SANDBOX_DISK_LIMIT_BYTES,
+  removeDirectoryRecursively,
   type LoopbackSandboxDiskManagerOptions,
 } from "../services/preview-worker/gvisor/sandboxDisk"
 import { GVisorOrphanReaper } from "../services/preview-worker/gvisor/gvisorOrphanReaper"
@@ -591,6 +592,53 @@ describe("LoopbackSandboxDiskManager", () => {
         (second as { value: { bundleDir: string } }).value.bundleDir,
       ])
     })
+
+    itOnLinux(
+      "lets startup recovery and a normal destroy remove the same retired bundle concurrently",
+      async () => {
+        let markerRemoved!: () => void
+        let release!: () => void
+        const reached = new Promise<void>(
+          (resolve) => (markerRemoved = resolve),
+        )
+        const gate = new Promise<void>((resolve) => (release = resolve))
+        const destroyer = manager(Number.MAX_SAFE_INTEGER, {
+          removeDirectory: async (candidate) => {
+            // Half-way through the real removal: the first entries are gone.
+            await rm(path.join(candidate, ".peephole-sandbox.json"))
+            markerRemoved()
+            await gate
+            await removeDirectoryRecursively(candidate)
+          },
+        })
+        const recoverer = manager()
+        const target = await destroyer.createAllocation({
+          expectedOutsideBytes: 1,
+        })
+        const destroying = destroyer.destroyAllocation(target)
+        await reached
+
+        const recovery = await recoverer.recoverAllocationLock().then(
+          () => ({ ok: true }),
+          (error: unknown) => ({ error }),
+        )
+        release()
+        const destroyed = await destroying.then(
+          () => ({ ok: true }),
+          (error: unknown) => ({ error }),
+        )
+
+        expect(recovery).not.toHaveProperty("error")
+        expect(destroyed).not.toHaveProperty("error")
+        expect(
+          (await readdirNames(bundlesRootDir)).filter(
+            (name) =>
+              name.includes("peephole-destroying") ||
+              name.startsWith("peephole-"),
+          ),
+        ).toEqual([])
+      },
+    )
 
     it("lets the reaper list allocations while another bundle is half-removed", async () => {
       const paused = pausedRemoval()
