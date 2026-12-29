@@ -537,7 +537,14 @@ export class LoopbackSandboxDiskManager implements SandboxDiskManager {
     if (!match?.[1]) {
       throw new Error("Retired allocation name is not owned by Peephole.")
     }
-    const stats = await lstat(candidate)
+    // A destroyer (or another recovery) may finish between readdir and here.
+    const stats = await lstat(candidate).catch(
+      (error: NodeJS.ErrnoException) => {
+        if (error.code === "ENOENT") return null
+        throw error
+      },
+    )
+    if (!stats) return
     if (!stats.isDirectory() || stats.isSymbolicLink()) {
       throw new Error(
         "Peephole-shaped retired allocation is not an ordinary directory.",
@@ -1043,11 +1050,20 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null
 }
 
-/** Production removal of a retired bundle (exported so tests can pause it half-way). */
+/**
+ * Production removal of a retired bundle (exported so tests can pause it half-way).
+ * A retired directory has already been proven owned and unmounted, and may be removed
+ * concurrently by startup recovery, so a path that vanishes underneath the removal is
+ * the expected outcome (force). Any other error still propagates, and the directory
+ * must really be gone afterwards.
+ */
 export async function removeDirectoryRecursively(
   candidate: string,
 ): Promise<void> {
-  await rm(candidate, { recursive: true, force: false })
+  await rm(candidate, { recursive: true, force: true })
+  if (await pathExists(candidate)) {
+    throw new Error("Retired sandbox allocation still exists after removal.")
+  }
 }
 
 async function assertOrdinaryPath(
