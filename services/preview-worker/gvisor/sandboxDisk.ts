@@ -122,6 +122,9 @@ export interface LoopbackSandboxDiskManagerOptions {
   /** Test seam for Windows, where opening a directory for fsync is not
    * supported. Production uses a real directory fsync on Linux. */
   syncDirectory?: (candidate: string) => Promise<void>
+  /** Test seam for the final recursive removal of a destroyed bundle, so tests
+   * can pause or fail it deterministically. Production removes recursively. */
+  removeDirectory?: (candidate: string) => Promise<void>
 }
 
 export interface FilesystemCapacity {
@@ -159,6 +162,7 @@ export class LoopbackSandboxDiskManager implements SandboxDiskManager {
     gid: number,
   ) => Promise<void>
   private readonly syncDirectory: (candidate: string) => Promise<void>
+  private readonly removeDirectory: (candidate: string) => Promise<void>
 
   constructor(options: LoopbackSandboxDiskManagerOptions = {}) {
     this.bundlesRootDir = options.bundlesRootDir ?? "/var/lib/peephole/jobs"
@@ -191,6 +195,9 @@ export class LoopbackSandboxDiskManager implements SandboxDiskManager {
     this.statFilesystem = options.statFilesystem ?? statfs
     this.chownPath = options.chownPath ?? chown
     this.syncDirectory = options.syncDirectory ?? fsyncDirectory
+    this.removeDirectory =
+      options.removeDirectory ??
+      ((candidate) => rm(candidate, { recursive: true, force: false }))
   }
 
   async createAllocation(
@@ -460,7 +467,7 @@ export class LoopbackSandboxDiskManager implements SandboxDiskManager {
     const owned = await this.requireOwnedAllocation(allocation.bundleDir)
     assertSameAllocation(owned, allocation)
     await this.cleanupWorkspace(owned)
-    await rm(owned.bundleDir, { recursive: true, force: false })
+    await this.removeDirectory(owned.bundleDir)
   }
 
   async recoverAllocationLock(): Promise<void> {

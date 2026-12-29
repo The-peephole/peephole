@@ -542,6 +542,74 @@ describe("LoopbackSandboxDiskManager", () => {
     ).rejects.toThrow(/Timed out waiting/)
     await expect(lstat(paths.temporaryDir)).resolves.toMatchObject({})
   })
+
+  describe("allocation admission versus concurrent destruction", () => {
+    /** A removal that deletes the ownership marker first and then waits, which is the
+     * state a recursive rm passes through (marker gone, directory still present). */
+    function pausedRemoval() {
+      let markerRemoved!: () => void
+      let release!: () => void
+      const reached = new Promise<void>((resolve) => (markerRemoved = resolve))
+      const gate = new Promise<void>((resolve) => (release = resolve))
+      const removeDirectory = async (candidate: string) => {
+        await rm(path.join(candidate, ".peephole-sandbox.json"))
+        markerRemoved()
+        await gate
+        await rm(candidate, { recursive: true, force: false })
+      }
+      return { removeDirectory, reached, release }
+    }
+
+    it("admits a new allocation while another bundle is half-removed", async () => {
+      const paused = pausedRemoval()
+      const disks = manager(Number.MAX_SAFE_INTEGER, {
+        removeDirectory: paused.removeDirectory,
+      })
+      const first = await disks.createAllocation({ expectedOutsideBytes: 10 })
+      const destroying = disks.destroyAllocation(first)
+      await paused.reached
+
+      const second = await disks
+        .createAllocation({ expectedOutsideBytes: 10 })
+        .then(
+          (value) => ({ value }),
+          (error: unknown) => ({ error }),
+        )
+      paused.release()
+      await destroying
+
+      expect(second).not.toHaveProperty("error")
+      const remaining = await disks.listOwnedAllocations()
+      expect(remaining.map((entry) => entry.bundleDir)).toEqual([
+        (second as { value: { bundleDir: string } }).value.bundleDir,
+      ])
+    })
+
+    it("lets the reaper list allocations while another bundle is half-removed", async () => {
+      const paused = pausedRemoval()
+      const disks = manager(Number.MAX_SAFE_INTEGER, {
+        removeDirectory: paused.removeDirectory,
+      })
+      const first = await disks.createAllocation({ expectedOutsideBytes: 10 })
+      const keep = await disks.createAllocation({ expectedOutsideBytes: 10 })
+      const destroying = disks.destroyAllocation(first)
+      await paused.reached
+
+      const listed = await disks.listOwnedAllocations().then(
+        (value) => ({ value }),
+        (error: unknown) => ({ error }),
+      )
+      paused.release()
+      await destroying
+
+      expect(listed).not.toHaveProperty("error")
+      expect(
+        (listed as { value: Array<{ bundleDir: string }> }).value.map(
+          (entry) => entry.bundleDir,
+        ),
+      ).toEqual([keep.bundleDir])
+    })
+  })
 })
 
 async function readdirNames(candidate: string): Promise<string[]> {
