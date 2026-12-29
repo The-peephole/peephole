@@ -31,7 +31,6 @@ import type {
 import type {
   BuildPlan,
   CreatePreviewJobRequest,
-  PreviewArtifactReference,
   PreviewRequester,
   QueuedPreviewJob,
 } from "../types/preview"
