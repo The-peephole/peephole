@@ -89,10 +89,17 @@ R = 6, 3 independent runs each (median [min..max]):
 
 | Execution model | N=1 | N=2 | N=3 | N=4 | N=6 | N=6 / N=1 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| N `fs.cp` in **one** Node process (what N worker loops do), default libuv pool | 7.8 | 6.9 | 8.4 | 10.9 | 16.1 | ×2.05 |
+| N `fs.cp` in **one** Node process (what N worker loops do), default libuv pool | 7.8 | 6.9 | 8.4 | 10.9 | 16.1 | ×2.05 (×1.7–×2.6, see note) |
 | same, `UV_THREADPOOL_SIZE=16` | 6.3 | 6.8 | 8.6 | 10.7 | 16.4 | ×2.58 |
 | N `fs.cp`, one Node process **each** | 6.0 | 5.5 | 6.1 | 6.9 | 8.5 | ×1.42 |
 | N coreutils `cp -a` (page-cache write-back not awaited) | 0.6 | 0.7 | 0.9 | 0.8 | 1.0 | ×1.77 |
+
+Note: with only 2 repetitions per cell the single-process N = 1 cell is noisy
+(rep 1: 9.5 s, rep 2: 6.1 s), so the ×2.05 ratio is the ratio of medians of
+two very different values; against the faster repetition it is ×2.6, against the
+slower ×1.7. The direction (single process scales worse than one process per
+copy, ×1.42 with repetitions 7.9 / 9.3 s at N = 6) is robust; the exact factor
+is not.
 
 * **[confirmed] In the single-process model the Node main thread reaches
   ≈ 1.0 core from N = 3** (0.98–1.00 cores; total process 1.8–1.9 cores) while the
@@ -241,3 +248,37 @@ same harness)
 4. Run `destroy` without holding the worker slot (after marking `ready`).
 5. Decide the target objective first (median latency, makespan, or throughput
    per core) and the worker count default from a 2 vCPU capacity curve.
+
+## 12. Addendum (P1C final verification, 2026-12-29)
+
+* **Reconciliation:** every number of the R = 6 table (80 cells: median, min, max
+  of makespan, jobs/min, median end-to-end, and the medians of allocate, walk,
+  copy, fetch, install, build, destroy) was recomputed from the raw events by
+  script and matched the table with **0 mismatches**; four transcription errors
+  in earlier drafts of this document (W3 build/destroy, W6 fetch, rest times)
+  had been corrected before. Sample sizes: 3 independent runs x 6 conditions x 6
+  jobs = **108 pipeline jobs, 0 failed, every condition's residue clean**;
+  the R = 1 baseline ran 6 jobs (3 stock, 3 instrumented) and the policy probe 3
+  jobs.
+* **Node main thread in the real pipeline [observed]:** the per-condition peak
+  of the Node main-thread CPU (250 ms samples) was 0.76-0.92 cores at W = 1 and
+  1.00-1.08 cores at every W >= 2 (all 12 conditions). This is consistent with
+  the isolated reproduction (saturation of one core) but is a peak, not an
+  average over the allocate windows.
+* **Harness defects found and fixed after P1B (no re-run of the experiments):**
+  (a) per-segment Node CPU columns were aggregated as NaN (fields sampled but not
+  aggregated); (b) the sandbox-memory probe matched no cgroup (container ids are
+  `<job UUID>-<8 hex>`), so it reported 0; (c) timer catch-up callbacks after a
+  blocked event loop produced impossible per-thread rates (> 1 core) and are now
+  dropped (< 100 ms); (d) a deterministic sha256 digest of the published
+  artifact tree is now recorded per job. Validated with three tiny runs
+  (8 jobs: 1 stock, 7 instrumented): the digest was identical for all of them
+  (`ba93e0c3daf55efe6a8a917c1f479536221758f4910649e3b755cc81d5644b0a`), the Node
+  main thread stayed <= 0.92 cores, and the first direct sandbox-memory
+  measurements were 422 MB and 562 MB of peak **total** for 2 concurrent sandboxes
+  (about 0.21-0.28 GB each; 2 runs, 4 sandboxes), in line with the P1A estimate
+  of 0.17 GB derived from MemAvailable. These three validation runs are not part
+  of any baseline number.
+* Because of (a)-(c) the P1B tables that came from the old harness contain **no**
+  per-segment Node CPU and **no** sandbox memory; the statements about them in
+  sections 4 and 9 rely on the isolated reproduction and the cgroup probe only.
