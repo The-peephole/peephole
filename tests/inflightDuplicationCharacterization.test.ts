@@ -1,8 +1,12 @@
 /**
- * P2D characterization (no product change): documents what the static preview pipeline does
- * today when several requests name the same public repository, commit and build plan.
- * These tests PASS on the current code and describe the duplicated work; a future
- * deduplication change is expected to change the "currently" expectations on purpose.
+ * P2D characterization: how the static preview pipeline treats several requests for the same public
+ * repository, commit and build plan.
+ *
+ * Tests whose behaviour Stage 1 (worker-side cache recheck, PR #80) did NOT change keep recording it.
+ * Three tests recorded "R requests -> R sandboxes/installs/builds/publishes" before Stage 1; they now assert
+ * the Stage 1 behaviour and say so in their names. The full Stage 1 contract (cancel, expiry, failure, lease,
+ * production host) is in tests/workerCacheRecheck*.test.ts. Parallel identical builds (W > 1) are still not
+ * deduplicated.
  */
 import { describe, expect, it, vi } from "vitest"
 
@@ -137,7 +141,7 @@ describe("duplicate work for the same public repository, commit and plan (curren
     expect(h.installer.calls).toHaveLength(1)
   })
 
-  it("state 3/4: R concurrent requests before completion create R jobs and run the whole pipeline R times", async () => {
+  it("state 3/4: R requests before completion still create R jobs; since Stage 1 a single worker builds only once (was R builds)", async () => {
     const R = 4
     const h = harness()
     const jobs = []
@@ -153,11 +157,12 @@ describe("duplicate work for the same public repository, commit and plan (curren
     expect(h.queue.size).toBe(R)
 
     expect(await h.drain()).toBe(R)
-    // Currently: R sandboxes, R installs, R builds, R published artifacts.
-    expect(h.sandbox.allocatedIds).toHaveLength(R)
-    expect(h.installer.calls).toHaveLength(R)
-    expect(h.builder.calls).toHaveLength(R)
-    expect(h.publisher.calls).toHaveLength(R)
+    // Since Stage 1: the first job builds, the other R - 1 are completed from the cache before any
+    // sandbox exists. Before Stage 1 each of these was R.
+    expect(h.sandbox.allocatedIds).toHaveLength(1)
+    expect(h.installer.calls).toHaveLength(1)
+    expect(h.builder.calls).toHaveLength(1)
+    expect(h.publisher.calls).toHaveLength(1)
   })
 
   it("the same requester with different idempotency keys is not deduplicated either", async () => {
@@ -169,7 +174,7 @@ describe("duplicate work for the same public repository, commit and plan (curren
     expect(h.queue.size).toBe(2)
   })
 
-  it("a job queued as a miss is not short-circuited when an identical build finished before it started", async () => {
+  it("since Stage 1 a job queued as a miss is completed from the cache when an identical build finished before it started (was: rebuilt)", async () => {
     const h = harness()
     await h.control.create(request, "request-0000000001", user(1))
     await h.control.create(request, "request-0000000002", user(2))
@@ -179,13 +184,14 @@ describe("duplicate work for the same public repository, commit and plan (curren
     // Worker 1 finishes completely and fills the artifact cache...
     await new PreviewJobWorkerFor(h).run(first)
     expect(await h.cache.get(first.cacheKey, new Date())).not.toBeNull()
-    // ...but the second job, already leased as a "miss", still rebuilds from scratch.
+    // ...and the second job, admitted as a "miss", is finished from it without a rebuild.
     await new PreviewJobWorkerFor(h).run(second)
-    expect(h.installer.calls).toHaveLength(2)
-    expect(h.publisher.calls).toHaveLength(2)
+    expect(h.installer.calls).toHaveLength(1)
+    expect(h.publisher.calls).toHaveLength(1)
+    expect((await h.control.get(second.jobId, user(2))).status).toBe("ready")
   })
 
-  it("the artifact cache keeps only the last completed duplicate (last writer wins)", async () => {
+  it("the artifact cache holds the artifact of the single build (was: the last of R duplicate builds)", async () => {
     const h = harness()
     await h.control.create(request, "request-0000000001", user(1))
     await h.control.create(request, "request-0000000002", user(2))
@@ -194,7 +200,7 @@ describe("duplicate work for the same public repository, commit and plan (curren
       (await h.control.get("job-00000002", user(2))).cacheKey,
       new Date(),
     )
-    expect(cached?.artifactId).toContain("job-00000002")
+    expect(cached?.artifactId).toContain("job-00000001")
   })
 
   it("a different build setting for the same commit has a different cache key", async () => {
