@@ -274,7 +274,7 @@ function slowProbe(s: HostSample): void {
   let mem = 0
   let count = 0
   for (const dir of readdirSync("/sys/fs/cgroup"))
-    if (/^peephole-[0-9a-f]{32}-[0-9a-f]{8}$/.test(dir))
+    if (/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}-[0-9a-f]{8}$/.test(dir))
       try {
         mem +=
           Number(readFileSync(`/sys/fs/cgroup/${dir}/memory.current`, "utf8")) /
