@@ -57,7 +57,7 @@ production spec" without an independent source.
 
 ## 4. Local experiment environment (recorded 2026-12-28)
 
-Windows host: i7-9700F (8 cores/8 threads, 3.0 GHz base), 23.9 GB RAM, balanced
+Windows host: 8-core / 8-thread desktop CPU (3.0 GHz base), 23.9 GB RAM, balanced
 power plan, ACPI thermal zone reads a constant 27.9 °C (**not trustworthy as a
 CPU temperature**). WSL2 (`.wslconfig`: memory 10 GB, swap 4 GB; default
 processors = 8): kernel 6.18.58.1, cgroup v2 (cpu, memory, pids, io), 1 TB
