@@ -47,7 +47,8 @@ const BASE_WS = need("P2A_SRC_WS")
 const WORK = need("P2A_WORK")
 const OUT = need("P2A_OUT")
 const VIEWS = (
-  process.env.P2A_VIEWS ?? "node-inproc,cp-a,overlay,bind-ro,bind-rw"
+  process.env.P2A_VIEWS ??
+  "node-inproc,node-child,cp-a,rsync,overlay,bind-ro,bind-rw"
 ).split(",")
 const RUNSC_ROOT = path.join(WORK, "runsc-state")
 const NODE_IN_ROOTFS = "/usr/local/bin/node"
@@ -194,6 +195,7 @@ async function main(): Promise<void> {
   const baseBefore = treeDigest(BASE, ["dev"])
   const wsBaseBefore = treeDigest(BASE_WS, [])
   const results: Record<string, Record<string, unknown>> = {}
+  let controlTree: Tree | null = null
   const log = (o: Record<string, unknown>): void =>
     appendFileSync(
       path.join(OUT, "p2a-isolation.jsonl"),
@@ -214,11 +216,22 @@ async function main(): Promise<void> {
     const root = path.join(WORK, `iso-${name}`)
     await view.materialize(root)
 
-    // S4 guest-visible equivalence (mtime ignored, top-level dev and workspace excluded)
+    // S4 (pre-registered): guest-visible tree equals the CURRENT copy's (control = node-inproc).
+    // S4b (supplementary): equals the base image. mtime, top-level dev and workspace are ignored.
     const viewTree = treeDigest(merged(root), ["dev", "workspace"])
     const baseSame = treeDigest(BASE, ["dev", "workspace"])
-    r.S4_equivalent = viewTree.digest === baseSame.digest
-    r.S4_diffs = r.S4_equivalent ? [] : firstDiffs(baseSame, viewTree)
+    if (name === "node-inproc") controlTree = viewTree
+    r.S4_equalsControl = controlTree
+      ? viewTree.digest === controlTree.digest
+      : null
+    r.S4_diffsVsControl =
+      controlTree && !r.S4_equalsControl
+        ? firstDiffs(controlTree, viewTree, 12)
+        : []
+    r.S4b_equalsBase = viewTree.digest === baseSame.digest
+    r.S4b_diffsVsBase = r.S4b_equalsBase
+      ? []
+      : firstDiffs(baseSame, viewTree, 12)
     const wsSt = lstatSync(path.join(merged(root), "workspace"))
     r.S4_workspace = `${(wsSt.mode & 0o7777).toString(8)} ${String(wsSt.uid)}:${String(wsSt.gid)}`
 
@@ -323,8 +336,11 @@ async function main(): Promise<void> {
     mountsLeft: mountsUnder(WORK).length,
   }
   log({ kind: "end", ...final })
-  rmSync(WORK, { recursive: true, force: true })
   process.stdout.write(JSON.stringify({ results, final }, null, 1) + "\n")
+  // Labelled manual step: runsc's own null-netns nsfs mount lives in the private state root.
+  for (const m of [...mountsUnder(WORK)].reverse())
+    execFileSync("umount", ["--", m])
+  rmSync(WORK, { recursive: true, force: true })
   if (!final.baseUnchangedAtEnd) process.exit(3)
 }
 
