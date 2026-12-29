@@ -107,3 +107,23 @@ private-copy candidates fail B. If no candidate passes, the result is
 **D. Drift check before any P2A measurement (protocol §4.2):** on the unchanged
 product, R = 1 stock × 3 and W = 3 / R = 6 stock × 1; each value must lie in the
 baseline range of its cell, otherwise re-baseline first.
+
+### D-addendum (written after drift check #1 and before the re-baseline runs)
+
+Drift check #1 (2026-12-29 12:08–12:11, unchanged product at `e7212c2`,
+`wsl-pro` stopped, 3 min rest): R = 1 stock end-to-end 21.7 / 17.9 / 17.8 s
+(baseline range 16.5–20.8: the first job is 0.9 s above), W = 3 / R = 6 stock
+makespan 40.0 s (baseline stock range 37.5–38.7) and median end-to-end 29.4 s
+(baseline stock range 28.8–29.3). Read strictly, rule D is **not satisfied**. The
+stock baseline cells are narrow (n = 3, ≈ 3 % spread) and the first job after a
+rest is known to be slow (P1B §5.3), so this is not yet evidence of an
+environment change, but the rule says to re-baseline first.
+
+Re-baseline procedure (fixed now): two more independent invocations with the same
+plan (`stock:1:1,stock:1:1,stock:1:1,stock:3:6`, ≥ 3 min rest each).
+The environment is called **stable** if the pooled stock cells (original baseline
+plus all drift invocations) have medians within ±5 % of the original medians;
+otherwise every P2A result is reported as "measured on a shifted environment".
+The pooled ranges replace the stock-cell ranges for later drift checks. The P2A
+candidate-vs-control comparison of criterion B is unaffected either way because
+every run contains its own same-session control.
