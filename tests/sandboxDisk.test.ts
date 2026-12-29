@@ -19,6 +19,7 @@ import type {
 import {
   LoopbackSandboxDiskManager,
   MIN_SANDBOX_DISK_LIMIT_BYTES,
+  removeDirectoryRecursively,
   type LoopbackSandboxDiskManagerOptions,
 } from "../services/preview-worker/gvisor/sandboxDisk"
 import { GVisorOrphanReaper } from "../services/preview-worker/gvisor/gvisorOrphanReaper"
@@ -106,6 +107,11 @@ function failed(stderr: string): ProcessRunResult {
   return { exitCode: 1, timedOut: false, stdout: "", stderr }
 }
 
+// The production allocation lock is released by renaming its directory, which Windows
+// refuses while a contending caller holds a handle on it. In-process lock contention is
+// therefore only exercised on Linux (the only platform the disk manager runs on).
+const itOnLinux = process.platform === "win32" ? it.skip : it
+
 describe("LoopbackSandboxDiskManager", () => {
   let bundlesRootDir: string
   let tools: LoopTools
@@ -136,7 +142,9 @@ describe("LoopbackSandboxDiskManager", () => {
         ffree: 1000,
       }),
       bootId: async () => "boot-test",
-      processExists: () => false,
+      // Only this process is alive, so concurrent callers in the test do not
+      // mistake a live in-process lock holder for a dead one.
+      processExists: (pid) => pid === process.pid,
       chownPath: async (candidate, uid, gid) => {
         ownershipChanges.push({ candidate, uid, gid })
       },
@@ -541,6 +549,286 @@ describe("LoopbackSandboxDiskManager", () => {
       }).recoverAllocationLock(),
     ).rejects.toThrow(/Timed out waiting/)
     await expect(lstat(paths.temporaryDir)).resolves.toMatchObject({})
+  })
+
+  describe("allocation admission versus concurrent destruction", () => {
+    /** A removal that deletes the ownership marker first and then waits, which is the
+     * state a recursive rm passes through (marker gone, directory still present). */
+    function pausedRemoval() {
+      let markerRemoved!: () => void
+      let release!: () => void
+      const reached = new Promise<void>((resolve) => (markerRemoved = resolve))
+      const gate = new Promise<void>((resolve) => (release = resolve))
+      const removeDirectory = async (candidate: string) => {
+        await rm(path.join(candidate, ".peephole-sandbox.json"))
+        markerRemoved()
+        await gate
+        await rm(candidate, { recursive: true, force: false })
+      }
+      return { removeDirectory, reached, release }
+    }
+
+    it("admits a new allocation while another bundle is half-removed", async () => {
+      const paused = pausedRemoval()
+      const disks = manager(Number.MAX_SAFE_INTEGER, {
+        removeDirectory: paused.removeDirectory,
+      })
+      const first = await disks.createAllocation({ expectedOutsideBytes: 10 })
+      const destroying = disks.destroyAllocation(first)
+      await paused.reached
+
+      const second = await disks
+        .createAllocation({ expectedOutsideBytes: 10 })
+        .then(
+          (value) => ({ value }),
+          (error: unknown) => ({ error }),
+        )
+      paused.release()
+      await destroying
+
+      expect(second).not.toHaveProperty("error")
+      const remaining = await disks.listOwnedAllocations()
+      expect(remaining.map((entry) => entry.bundleDir)).toEqual([
+        (second as { value: { bundleDir: string } }).value.bundleDir,
+      ])
+    })
+
+    itOnLinux(
+      "lets startup recovery and a normal destroy remove the same retired bundle concurrently",
+      async () => {
+        let markerRemoved!: () => void
+        let release!: () => void
+        const reached = new Promise<void>(
+          (resolve) => (markerRemoved = resolve),
+        )
+        const gate = new Promise<void>((resolve) => (release = resolve))
+        const destroyer = manager(Number.MAX_SAFE_INTEGER, {
+          removeDirectory: async (candidate) => {
+            // Half-way through the real removal: the first entries are gone.
+            await rm(path.join(candidate, ".peephole-sandbox.json"))
+            markerRemoved()
+            await gate
+            await removeDirectoryRecursively(candidate)
+          },
+        })
+        const recoverer = manager()
+        const target = await destroyer.createAllocation({
+          expectedOutsideBytes: 1,
+        })
+        const destroying = destroyer.destroyAllocation(target)
+        await reached
+
+        const recovery = await recoverer.recoverAllocationLock().then(
+          () => ({ ok: true }),
+          (error: unknown) => ({ error }),
+        )
+        release()
+        const destroyed = await destroying.then(
+          () => ({ ok: true }),
+          (error: unknown) => ({ error }),
+        )
+
+        expect(recovery).not.toHaveProperty("error")
+        expect(destroyed).not.toHaveProperty("error")
+        expect(
+          (await readdirNames(bundlesRootDir)).filter(
+            (name) =>
+              name.includes("peephole-destroying") ||
+              name.startsWith("peephole-"),
+          ),
+        ).toEqual([])
+      },
+    )
+
+    it("lets the reaper list allocations while another bundle is half-removed", async () => {
+      const paused = pausedRemoval()
+      const disks = manager(Number.MAX_SAFE_INTEGER, {
+        removeDirectory: paused.removeDirectory,
+      })
+      const first = await disks.createAllocation({ expectedOutsideBytes: 10 })
+      const keep = await disks.createAllocation({ expectedOutsideBytes: 10 })
+      const destroying = disks.destroyAllocation(first)
+      await paused.reached
+
+      const listed = await disks.listOwnedAllocations().then(
+        (value) => ({ value }),
+        (error: unknown) => ({ error }),
+      )
+      paused.release()
+      await destroying
+
+      expect(listed).not.toHaveProperty("error")
+      expect(
+        (listed as { value: Array<{ bundleDir: string }> }).value.map(
+          (entry) => entry.bundleDir,
+        ),
+      ).toEqual([keep.bundleDir])
+    })
+
+    itOnLinux(
+      "releases a bundle exactly once when two callers destroy it concurrently",
+      async () => {
+        const disks = manager()
+        const target = await disks.createAllocation({
+          expectedOutsideBytes: 10,
+        })
+        const results = await Promise.allSettled([
+          disks.destroyAllocation(target),
+          disks.destroyAllocation(target),
+        ])
+        expect(results.filter((r) => r.status === "fulfilled")).toHaveLength(1)
+        expect(results.filter((r) => r.status === "rejected")).toHaveLength(1)
+        expect(await disks.listOwnedAllocations()).toEqual([])
+        expect(
+          (await readdirNames(bundlesRootDir)).filter((name) =>
+            name.startsWith("peephole-"),
+          ),
+        ).toEqual([])
+        await expect(disks.destroyAllocation(target)).rejects.toThrow()
+      },
+    )
+
+    itOnLinux(
+      "does not admit beyond capacity when admissions race each other and a destroy",
+      async () => {
+        const outsideBytes = 10
+        const available = 3 * MIN_SANDBOX_DISK_LIMIT_BYTES + outsideBytes
+        const disks = manager(available)
+        const old = await disks.createAllocation({ expectedOutsideBytes: 1 })
+        // Capacity for exactly one live allocation once `old` is gone.
+        const outcomes = await Promise.allSettled([
+          disks.destroyAllocation(old),
+          disks.createAllocation({ expectedOutsideBytes: outsideBytes }),
+          disks.createAllocation({ expectedOutsideBytes: outsideBytes }),
+          disks.createAllocation({ expectedOutsideBytes: outsideBytes }),
+        ])
+        const admitted = outcomes
+          .slice(1)
+          .filter((outcome) => outcome.status === "fulfilled")
+        expect(admitted.length).toBeGreaterThanOrEqual(0)
+        expect(admitted.length).toBeLessThanOrEqual(1)
+        for (const outcome of outcomes.slice(1)) {
+          if (outcome.status === "rejected") {
+            expect(String(outcome.reason)).toMatch(
+              /Insufficient host disk space/,
+            )
+          }
+        }
+        expect(await disks.listOwnedAllocations()).toHaveLength(admitted.length)
+      },
+    )
+
+    it("keeps the bundle intact and retryable when the allocation lock cannot be taken", async () => {
+      const disks = manager(Number.MAX_SAFE_INTEGER, {
+        processExists: () => true,
+      })
+      const target = await disks.createAllocation({ expectedOutsideBytes: 10 })
+      const lockDir = path.join(
+        bundlesRootDir,
+        ".peephole-disk-allocation.lock",
+      )
+      await mkdir(lockDir)
+      await writeFile(
+        path.join(lockDir, "owner.json"),
+        JSON.stringify({
+          version: 1,
+          pid: 4242,
+          bootId: "boot-test",
+          createdAt: new Date(0).toISOString(),
+        }),
+      )
+      let reads = 0
+      const blocked = manager(Number.MAX_SAFE_INTEGER, {
+        processExists: () => true,
+        now: () => new Date(reads++ === 0 ? 0 : 20_000),
+      })
+      await expect(blocked.destroyAllocation(target)).rejects.toThrow(
+        /Timed out waiting/,
+      )
+      await expect(lstat(target.bundleDir)).resolves.toMatchObject({})
+      await expect(
+        readFile(path.join(target.bundleDir, ".peephole-sandbox.json"), "utf8"),
+      ).resolves.toContain(target.allocationId)
+
+      await rm(lockDir, { recursive: true })
+      await disks.destroyAllocation(target)
+      expect(await disks.listOwnedAllocations()).toEqual([])
+    })
+
+    it("surfaces a real removal error, leaves admission unblocked and finishes the removal at recovery", async () => {
+      let failing = true
+      const disks = manager(Number.MAX_SAFE_INTEGER, {
+        removeDirectory: async (candidate) => {
+          if (failing) {
+            await rm(path.join(candidate, ".peephole-sandbox.json"))
+            throw Object.assign(new Error("EIO: injected"), { code: "EIO" })
+          }
+          await rm(candidate, { recursive: true, force: false })
+        },
+      })
+      const doomed = await disks.createAllocation({ expectedOutsideBytes: 10 })
+      await expect(disks.destroyAllocation(doomed)).rejects.toThrow(/EIO/)
+
+      const retired = path.join(
+        bundlesRootDir,
+        `.peephole-destroying-${doomed.allocationId}`,
+      )
+      await expect(lstat(retired)).resolves.toMatchObject({})
+      // The failed removal no longer poisons admission or the reaper's listing.
+      expect(await disks.listOwnedAllocations()).toEqual([])
+      const next = await disks.createAllocation({ expectedOutsideBytes: 10 })
+      expect(await disks.listOwnedAllocations()).toHaveLength(1)
+
+      failing = false
+      await disks.recoverAllocationLock()
+      await expect(lstat(retired)).rejects.toMatchObject({ code: "ENOENT" })
+      await expect(lstat(next.bundleDir)).resolves.toMatchObject({})
+    })
+
+    it("still fails closed on a corrupt live bundle while another one is retired", async () => {
+      const disks = manager()
+      const live = await disks.createAllocation({ expectedOutsideBytes: 10 })
+      const gone = await disks.createAllocation({ expectedOutsideBytes: 10 })
+      await rm(path.join(live.bundleDir, ".peephole-sandbox.json"))
+      await disks.destroyAllocation(gone).catch(() => undefined)
+      await expect(disks.listOwnedAllocations()).rejects.toThrow()
+      await expect(
+        disks.createAllocation({ expectedOutsideBytes: 10 }),
+      ).rejects.toThrow()
+    })
+
+    it("does not follow or remove a retired-allocation symlink during recovery", async () => {
+      const target = path.join(bundlesRootDir, "operator-owned")
+      await mkdir(target)
+      await writeFile(path.join(target, "keep"), "safe")
+      const link = path.join(
+        bundlesRootDir,
+        `.peephole-destroying-${"c".repeat(32)}`,
+      )
+      await symlink(target, link, "junction")
+      await expect(manager().recoverAllocationLock()).rejects.toThrow(
+        /not an ordinary directory/,
+      )
+      await expect(readFile(path.join(target, "keep"), "utf8")).resolves.toBe(
+        "safe",
+      )
+    })
+
+    it("refuses to remove a retired allocation that still has a loop device attached", async () => {
+      const disks = manager()
+      const stale = path.join(
+        bundlesRootDir,
+        `.peephole-destroying-${"d".repeat(32)}`,
+      )
+      await mkdir(stale)
+      await writeFile(path.join(stale, "workspace.img"), "")
+      tools.loop = {
+        name: "/dev/loop7",
+        backingFile: path.join(stale, "workspace.img"),
+      }
+      await expect(disks.recoverAllocationLock()).rejects.toThrow(/loop device/)
+      await expect(lstat(stale)).resolves.toMatchObject({})
+    })
   })
 })
 
