@@ -65,6 +65,32 @@ Each allocation still gets its **own private copy** of the trusted base rootfs
 The admission size of the base image (`directoryLogicalBytes`) and the reservation
 formula below are unchanged: each job still holds a private copy.
 
+## How a bundle is destroyed
+
+`destroyAllocation()` unmounts the workspace, detaches the loop device and removes the
+image first (unchanged). It then **retires** the bundle: under the allocation lock it
+re-proves ownership and renames `peephole-<id>` to `.peephole-destroying-<id>` (one
+atomic step), releases the lock, and only then removes the retired directory
+recursively.
+
+* Admission, `updateReservedOutsideBytes()`, `mountWorkspace()` and the orphan reaper
+  read every `peephole-<id>` marker. A recursive removal deletes the marker while the
+  directory is still listed; those readers must fail closed on a marker-less bundle,
+  so removing it in place failed an unrelated job (`ENOENT … .peephole-sandbox.json`).
+  A retired bundle is no longer in the owned set, so no reader can see it half-deleted.
+* The reservation is released at the rename, after the loop, mount and image are gone.
+  The bytes still on disk are visible to `statfs` until removed, so admission is never
+  more permissive than the space actually free.
+* A second concurrent destroyer fails its ownership re-check under the lock, so a
+  bundle is released once. A real I/O error from the removal still propagates.
+* If the removal is interrupted or fails, the `.peephole-destroying-<id>` directory
+  stays; `recoverAllocationLock()` (startup reaper) finishes it after checking that the
+  name and canonical path are exact, it is an ordinary directory, no final bundle with
+  the same id exists, and no mount or loop device references it. It is not retried by
+  the periodic reaper.
+* `destroyAllocation()` now needs the allocation lock (10 s timeout). If the lock
+  cannot be taken the bundle stays intact with its marker and the call can be retried.
+
 ## Why loop-backed ext4
 
 - A project quota on the host filesystem would require filesystem-specific
