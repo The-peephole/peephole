@@ -148,6 +148,8 @@ interface HostSample {
   nodeCores: number
   nodeMainCores: number
   nodeBusyThreads: number
+  dirtyMb: number
+  writebackMb: number
 }
 interface Raw {
   t: number
@@ -244,6 +246,8 @@ function takeSample(): HostSample | null {
     nodeCores: 0,
     nodeMainCores: 0,
     nodeBusyThreads: 0,
+    dirtyMb: meminfo("Dirty"),
+    writebackMb: meminfo("Writeback"),
   }
   const ticks = nodeThreadTicks()
   let tot = 0
@@ -735,6 +739,7 @@ async function main(): Promise<void> {
       )
       if (truncate)
         await database.query("DELETE FROM peephole_preview_artifacts")
+      const raw0 = rawCounters()
       const t0 = Date.now()
       const jobs = await Promise.all(
         Array.from({ length: spec.requests }, async (_u, index) => {
@@ -800,6 +805,19 @@ async function main(): Promise<void> {
         await sleep(1000)
         after = residueNow()
       }
+      const raw1 = rawCounters()
+      // Write-back tail: how long the kernel needs to flush what this condition dirtied
+      // (a faster copy can merely defer its writes). Bounded to 30 s.
+      const dirtyAtEndMb = meminfo("Dirty")
+      const writebackAtEndMb = meminfo("Writeback")
+      const flushStart = Date.now()
+      while (
+        Date.now() - flushStart < 30_000 &&
+        meminfo("Dirty") + meminfo("Writeback") >= 20
+      )
+        await sleep(500)
+      const flushSeconds = (Date.now() - flushStart) / 1000
+      const raw2 = rawCounters()
       // segment statistics
       const byType: Record<string, number[]> = {}
       for (const s of segs) (byType[s.seg] ??= []).push(s.t1 - s.t0)
@@ -841,6 +859,12 @@ async function main(): Promise<void> {
         idleLoad,
         net,
         makespanMs,
+        deviceWrittenDuringMb:
+          ((raw1.sectorsW - raw0.sectorsW) * 512) / 2 ** 20,
+        deviceWrittenTotalMb: ((raw2.sectorsW - raw0.sectorsW) * 512) / 2 ** 20,
+        dirtyAtEndMb,
+        writebackAtEndMb,
+        flushSeconds,
         failed: jobs.filter((j) => j.status !== "ready").length,
         jobs,
         segMs: Object.fromEntries(
@@ -878,6 +902,8 @@ async function main(): Promise<void> {
           nodeCoresMax: Math.max(...hostAll((x) => x.nodeCores)),
           nodeMainMax: Math.max(...hostAll((x) => x.nodeMainCores)),
           nodeBusyThreadsMax: Math.max(...hostAll((x) => x.nodeBusyThreads)),
+          dirtyMaxMb: Math.max(...hostAll((x) => x.dirtyMb)),
+          writebackMaxMb: Math.max(...hostAll((x) => x.writebackMb)),
           allowedCpus: [...new Set(win.map((x) => x.allowed).filter(Boolean))],
         },
         workerErrors: errors.slice(0, 3),
