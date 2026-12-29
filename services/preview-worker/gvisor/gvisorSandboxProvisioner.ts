@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto"
-import { cp, mkdir } from "node:fs/promises"
+import { mkdir } from "node:fs/promises"
 import path from "node:path"
 
 import {
@@ -16,6 +16,7 @@ import type {
 import { VethNatNetworkProvisioner } from "./networkNamespace"
 import { NodeProcessRunner } from "./nodeProcessRunner"
 import type { ProcessRunner } from "./processRunner"
+import { CpArchiveRootfsCopier, type RootfsCopier } from "./rootfsCopy"
 import { runscDeleteArgs, runscKillArgs } from "./runscCli"
 import {
   directoryLogicalBytes,
@@ -33,14 +34,18 @@ export interface GVisorSandboxProvisionerOptions {
   processRunner?: ProcessRunner
   networkProvisioner?: VethNatNetworkProvisioner
   diskManager?: SandboxDiskManager
+  /** Produces the per-job private rootfs copy. Production uses `cp -a` in a
+   * separate process; hosts without GNU cp (portable tests) inject a stand-in. */
+  rootfsCopier?: RootfsCopier
   /** Test seam for hosts that cannot perform Linux uid/gid ownership changes. */
   normalizeWorkspaceOwnership?: typeof normalizeSandboxWorkspaceOwnership
   now?: () => Date
 }
 
 /**
- * Allocates a trusted read-only base-rootfs copy and a separate, fixed-size
- * loop-backed ext4 workspace. HOME and npm's cache live on that workspace.
+ * Allocates a trusted read-only base-rootfs copy (a private per-job copy made
+ * by `cp -a` in a separate process, see rootfsCopy.ts) and a separate,
+ * fixed-size loop-backed ext4 workspace. HOME and npm's cache live on that workspace.
  * Admission also accounts for the rootfs copy and bounded publication bytes.
  */
 export class GVisorSandboxProvisioner implements SandboxProvisioner {
@@ -50,6 +55,7 @@ export class GVisorSandboxProvisioner implements SandboxProvisioner {
   private readonly processRunner: ProcessRunner
   private readonly networkProvisioner: VethNatNetworkProvisioner
   private readonly diskManager: SandboxDiskManager
+  private readonly rootfsCopier: RootfsCopier
   private readonly now: () => Date
 
   constructor(private readonly options: GVisorSandboxProvisionerOptions) {
@@ -67,6 +73,9 @@ export class GVisorSandboxProvisioner implements SandboxProvisioner {
         bundlesRootDir: options.bundlesRootDir,
         processRunner: this.processRunner,
       })
+    this.rootfsCopier =
+      options.rootfsCopier ??
+      new CpArchiveRootfsCopier({ processRunner: this.processRunner })
     this.now = options.now ?? (() => new Date())
   }
 
@@ -85,12 +94,7 @@ export class GVisorSandboxProvisioner implements SandboxProvisioner {
     const containerRoot = path.join(allocation.bundleDir, "rootfs")
 
     try {
-      await cp(this.options.baseRootfsImage, containerRoot, {
-        recursive: true,
-        filter: (source) =>
-          !isBaseRootfsDevPath(this.options.baseRootfsImage, source),
-        verbatimSymlinks: true,
-      })
+      await this.rootfsCopier.copy(this.options.baseRootfsImage, containerRoot)
       // The destination must exist in the OCI rootfs for runtimes that do not
       // create bind targets. It remains 0755 and hidden by the uid-owned ext4
       // mount; the old world-writable rootfs workspace is gone.
@@ -257,9 +261,4 @@ export class GVisorSandboxProvisioner implements SandboxProvisioner {
       throw error
     }
   }
-}
-
-function isBaseRootfsDevPath(baseRootfsImage: string, source: string): boolean {
-  const relative = path.relative(baseRootfsImage, source)
-  return relative === "dev" || relative.startsWith(`dev${path.sep}`)
 }

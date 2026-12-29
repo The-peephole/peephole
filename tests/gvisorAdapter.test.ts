@@ -18,6 +18,7 @@ import {
 import { FakeSandboxDiskManager } from "./fakeSandboxDiskManager"
 import { RunnerDiskLimitError } from "../services/preview-worker/local/commandRunner"
 import type { VethNatNetworkProvisioner } from "../services/preview-worker/gvisor/networkNamespace"
+import { portableRootfsCopier } from "./support/portableRootfsCopier"
 
 describe("buildOciRuntimeSpec", () => {
   it("produces a non-root, capability-stripped, quota'd spec", () => {
@@ -163,6 +164,7 @@ describe("GVisorSandboxProvisioner + RunscCommandRunner (fake runsc)", () => {
     const diskManager = new FakeSandboxDiskManager(bundlesRootDir)
     const provisioner = new GVisorSandboxProvisioner({
       baseRootfsImage,
+      rootfsCopier: portableRootfsCopier,
       bundlesRootDir,
       processRunner,
       diskManager,
@@ -212,6 +214,7 @@ describe("GVisorSandboxProvisioner + RunscCommandRunner (fake runsc)", () => {
     const processRunner = new FakeProcessRunner()
     const provisioner = new GVisorSandboxProvisioner({
       baseRootfsImage,
+      rootfsCopier: portableRootfsCopier,
       bundlesRootDir,
       processRunner,
       diskManager: new FakeSandboxDiskManager(bundlesRootDir),
@@ -246,6 +249,7 @@ describe("GVisorSandboxProvisioner + RunscCommandRunner (fake runsc)", () => {
     })
     const provisioner = new GVisorSandboxProvisioner({
       baseRootfsImage,
+      rootfsCopier: portableRootfsCopier,
       bundlesRootDir,
       processRunner,
       diskManager: new FakeSandboxDiskManager(bundlesRootDir),
@@ -271,6 +275,7 @@ describe("GVisorSandboxProvisioner + RunscCommandRunner (fake runsc)", () => {
     })
     const provisioner = new GVisorSandboxProvisioner({
       baseRootfsImage,
+      rootfsCopier: portableRootfsCopier,
       bundlesRootDir,
       processRunner,
       diskManager: new FakeSandboxDiskManager(bundlesRootDir),
@@ -289,6 +294,7 @@ describe("GVisorSandboxProvisioner + RunscCommandRunner (fake runsc)", () => {
     const processRunner = new FakeProcessRunner()
     const provisioner = new GVisorSandboxProvisioner({
       baseRootfsImage,
+      rootfsCopier: portableRootfsCopier,
       bundlesRootDir,
       processRunner,
       diskManager: new FakeSandboxDiskManager(bundlesRootDir),
@@ -346,6 +352,7 @@ describe("GVisorSandboxProvisioner + RunscCommandRunner (fake runsc)", () => {
     const processRunner = new WatchableProcessRunner()
     const provisioner = new GVisorSandboxProvisioner({
       baseRootfsImage,
+      rootfsCopier: portableRootfsCopier,
       bundlesRootDir,
       processRunner,
       diskManager: new FakeSandboxDiskManager(bundlesRootDir),
@@ -427,6 +434,7 @@ describe("GVisorSandboxProvisioner.ensureIngressOnlyNetworkNamespace", () => {
     const networkProvisioner = new FakeNetworkProvisioner()
     const provisioner = new GVisorSandboxProvisioner({
       baseRootfsImage,
+      rootfsCopier: portableRootfsCopier,
       bundlesRootDir,
       processRunner,
       diskManager: new FakeSandboxDiskManager(bundlesRootDir),
@@ -464,6 +472,7 @@ describe("GVisorSandboxProvisioner.ensureIngressOnlyNetworkNamespace", () => {
     const networkProvisioner = new FakeNetworkProvisioner()
     const provisioner = new GVisorSandboxProvisioner({
       baseRootfsImage,
+      rootfsCopier: portableRootfsCopier,
       bundlesRootDir,
       processRunner,
       diskManager: new FakeSandboxDiskManager(bundlesRootDir),
@@ -487,6 +496,7 @@ describe("GVisorSandboxProvisioner.ensureIngressOnlyNetworkNamespace", () => {
     const networkProvisioner = new FakeNetworkProvisioner()
     const provisioner = new GVisorSandboxProvisioner({
       baseRootfsImage,
+      rootfsCopier: portableRootfsCopier,
       bundlesRootDir,
       processRunner,
       diskManager: new FakeSandboxDiskManager(bundlesRootDir),
@@ -512,6 +522,7 @@ describe("GVisorSandboxProvisioner.ensureIngressOnlyNetworkNamespace", () => {
     const networkProvisioner = new FakeNetworkProvisioner()
     const provisioner = new GVisorSandboxProvisioner({
       baseRootfsImage,
+      rootfsCopier: portableRootfsCopier,
       bundlesRootDir,
       processRunner,
       diskManager: new FakeSandboxDiskManager(bundlesRootDir),
@@ -538,6 +549,7 @@ describe("GVisorSandboxProvisioner.ensureIngressOnlyNetworkNamespace", () => {
     const networkProvisioner = new FakeNetworkProvisioner()
     const provisioner = new GVisorSandboxProvisioner({
       baseRootfsImage,
+      rootfsCopier: portableRootfsCopier,
       bundlesRootDir,
       processRunner,
       diskManager: new FakeSandboxDiskManager(bundlesRootDir),
@@ -566,6 +578,7 @@ describe("GVisorSandboxProvisioner.ensureIngressOnlyNetworkNamespace", () => {
     const networkProvisioner = new FakeNetworkProvisioner()
     const provisioner = new GVisorSandboxProvisioner({
       baseRootfsImage,
+      rootfsCopier: portableRootfsCopier,
       bundlesRootDir,
       processRunner,
       diskManager: new FakeSandboxDiskManager(bundlesRootDir),

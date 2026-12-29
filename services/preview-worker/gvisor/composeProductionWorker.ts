@@ -45,6 +45,8 @@ export interface ComposeProductionWorkerOptions {
   /** Shared with startup/maintenance reconciliation in production so disk
    * lifecycle ownership cannot diverge between allocators and reapers. */
   diskManager?: SandboxDiskManager
+  /** Portable-test seam; production copies the base rootfs with `cp -a`. */
+  rootfsCopier?: GVisorSandboxProvisionerOptions["rootfsCopier"]
   /** Portable-test seam; production uses descriptor-based uid/gid changes. */
   normalizeWorkspaceOwnership?: GVisorSandboxProvisionerOptions["normalizeWorkspaceOwnership"]
 }
@@ -82,6 +84,7 @@ export function composeProductionWorker(
     processRunner: options.processRunner,
     networkProvisioner: options.networkProvisioner,
     diskManager: options.diskManager,
+    rootfsCopier: options.rootfsCopier,
     normalizeWorkspaceOwnership: options.normalizeWorkspaceOwnership,
   })
   const installRunner = new RunscCommandRunner({
