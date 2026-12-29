@@ -435,7 +435,10 @@ describe.skipIf(process.platform !== "linux")(
         ["d/setuid", 0o4755],
         ["d/setgid", 0o2755],
         ["d/sticky", 0o1644],
-        ["d/mode-zero", 0o000],
+        // mode 000 is unreadable for a non-root user (the copy would rightly fail); root-only below
+        ...(process.getuid?.() === 0
+          ? ([["d/mode-zero", 0o000]] as Array<[string, number]>)
+          : []),
         ["d/-leading-dash", 0o644],
         ["d/with space", 0o600],
         ["d/uni-한글-é", 0o640],
