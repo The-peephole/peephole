@@ -331,6 +331,60 @@ describe("worker-side build cache recheck (static previews)", () => {
     expect((await h.control.get(second.job.id, user(2))).status).toBe("ready")
   })
 
+  it("a cancelled job never reaches a sandbox or the cache path", async () => {
+    const h = harness()
+    await h.control.create(request, "request-0000000001", user(1))
+    const b = await h.control.create(request, "request-0000000002", user(2))
+    await h.worker().run(dequeue(h))
+    const leased = dequeue(h) // already leased by a worker when the user cancels
+    await h.control.cancel(b.job.id, user(2))
+    await h.worker().run(leased)
+    expect((await h.control.get(b.job.id, user(2))).status).toBe("cancelled")
+    expect(h.sandbox.allocatedIds).toHaveLength(1)
+  })
+
+  it("an expired queued job is failed on its deadline, not completed from the cache, and costs no sandbox", async () => {
+    const h = harness({ artifactTtlMs: 60 * 60_000, jobTimeoutMs: 10 * 60_000 })
+    await h.control.create(request, "request-0000000001", user(1))
+    const b = await h.control.create(request, "request-0000000002", user(2))
+    await h.worker().run(dequeue(h)) // cache is valid for an hour
+    h.advance(11 * 60_000) // job 2 passed its own 10 minute deadline while queued
+    await h.worker().run(dequeue(h))
+    const job = await h.control.get(b.job.id, user(2))
+    // Failed on its deadline; reading it after the deadline reports the terminal job as expired.
+    expect(["failed", "expired"]).toContain(job.status)
+    expect(job.errorCode).toBe("RUNNER_TIMEOUT")
+    expect(job.artifact).toBeNull()
+    expect(h.sandbox.allocatedIds).toHaveLength(1)
+    expect(h.installer.calls).toHaveLength(1)
+  })
+
+  it("an expired queued job with no cache entry costs no sandbox either", async () => {
+    const h = harness({ jobTimeoutMs: 10 * 60_000 })
+    const a = await h.control.create(request, "request-0000000001", user(1))
+    h.advance(11 * 60_000)
+    await h.worker().run(dequeue(h))
+    const job = await h.control.get(a.job.id, user(1))
+    expect(["failed", "expired"]).toContain(job.status)
+    expect(job.errorCode).toBe("RUNNER_TIMEOUT")
+    expect(h.sandbox.allocatedIds).toHaveLength(0)
+  })
+
+  it("a lease that was lost (aborted signal) completes nothing and allocates nothing", async () => {
+    const h = harness()
+    await h.control.create(request, "request-0000000001", user(1))
+    const b = await h.control.create(request, "request-0000000002", user(2))
+    await h.worker().run(dequeue(h))
+    const controller = new AbortController()
+    const second = dequeue(h)
+    const lost = h.worker().run(second, { signal: controller.signal })
+    controller.abort()
+    await lost.catch(() => undefined)
+    const job = await h.control.get(b.job.id, user(2))
+    expect(job.status).not.toBe("ready")
+    expect(h.sandbox.allocatedIds).toHaveLength(1)
+  })
+
   it("a failed build registers nothing and the next job builds for itself", async () => {
     const h = harness({ builderFailure: new Error("build exploded") })
     const a = await h.control.create(request, "request-0000000001", user(1))

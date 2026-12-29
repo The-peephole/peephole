@@ -104,8 +104,12 @@ export class PreviewJobWorker {
       }
       // An identical build may have finished since this job was admitted as a miss;
       // reuse it before spending a sandbox, rootfs copy, install and build.
+      signal.throwIfAborted() // a lost lease must not complete anything
       if (await this.controlPlane.completeFromCache(queued.jobId)) return
       signal.throwIfAborted()
+      // Cancelled or expired jobs must not cost a sandbox: isWorkerJobActive also applies
+      // the job deadline, which startWorkerJob does not.
+      if (!(await this.controlPlane.isWorkerJobActive(queued.jobId))) return
       workspace = await this.sandbox.allocate(queued.jobId)
       signal.throwIfAborted()
       await this.runPipeline({ ...queued, plan }, workspace, signal)

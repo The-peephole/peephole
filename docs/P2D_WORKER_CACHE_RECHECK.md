@@ -42,6 +42,20 @@ Other checks: format, lint, typecheck; Windows 3 262 passed; Linux 3 334 passed;
 exercise the cache path; it is covered by the in-memory tests and the PostgreSQL-backed harness below).
 **Not run:** real temporary-database suite, M11/M12 combined harness.
 
+## 2.1 Closeout review: expired jobs, lost leases, a missing artifact directory
+
+A second review before merge found three gaps in the first version, each now covered by a test that fails on
+the earlier code: (1) `startWorkerJob` does not apply a job's own deadline, so a queued job already past it was
+started and, with a valid cache entry, could have been completed `ready`; without one it still allocated a
+sandbox until the first cancellation poll (the second part pre-dates Stage 1). `completeFromCache` now applies the
+deadline first (the job fails as `RUNNER_TIMEOUT`, never `ready`), and the worker checks `isWorkerJobActive`
+(which also applies the deadline) before `sandbox.allocate`, so cancelled or expired jobs cost no sandbox.
+(2) A lease already lost (aborted signal) could still complete a job from the cache; the signal is now checked
+first. (3) New `tests/workerCacheRecheckProductionHost.test.ts` runs the recheck against the real
+`ProductionArtifactHost`: a present artifact is reused and signed; a deleted artifact directory, or one that lost
+its `index.html`, is never reused and the job rebuilds (these passed already: the host's `sign()` refuses them).
+Cancelled-before-start jobs were already safe (`startWorkerJob` skips non-active jobs).
+
 ## 3. Minimal measurement [measured]
 
 Protocol: W = 1, R = 6 requests issued together by 6 requesters, cache table emptied at the start of every

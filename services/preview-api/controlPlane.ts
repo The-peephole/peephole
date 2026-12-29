@@ -367,8 +367,11 @@ export class PreviewControlPlane {
    * queue retries. The cache entry itself is never written or extended here.
    */
   async completeFromCache(jobId: string): Promise<boolean> {
-    const current = await this.store.get(jobId)
-    if (current?.status !== "fetching") return false
+    const stored = await this.store.get(jobId)
+    if (!stored) return false
+    // A job past its own deadline is failed (RUNNER_TIMEOUT) here, not resurrected.
+    const current = await this.refreshExpiry(stored)
+    if (current.status !== "fetching") return false
 
     const now = this.now()
     let cached: { artifactId: string; expiresAt: Date } | null
@@ -393,7 +396,11 @@ export class PreviewControlPlane {
 
     let completed = false
     await this.store.update(jobId, (job) => {
-      if (job.status !== "fetching") return job
+      if (
+        job.status !== "fetching" ||
+        new Date(job.expiresAt).getTime() <= this.now().getTime()
+      )
+        return job
       completed = true
       return {
         ...transition(job, "ready", this.now()),
