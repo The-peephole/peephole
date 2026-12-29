@@ -99,6 +99,19 @@ fell from 1.8 s to 0.83 s at W3, but makespan and end-to-end were not distinguis
 (W3 23.5 s vs 22.7 s; W6 15.3 s vs 15.3 s). The cache therefore brings no measurable end-to-end gain here
 and stays out.
 
+## 6.1 Independent re-review after the first fix [measured]
+
+A second review of the retire-then-remove design found one real defect and fixed it:
+the retired directory is removed **outside** the lock, so startup recovery
+(`recoverAllocationLock()`) can remove the same directory while a normal destroyer is still
+removing it. The loser failed with ENOENT (a destroyer failing its job cleanup, or recovery
+failing the startup gate). A deterministic Linux test (recovery runs while a destroyer is paused
+half-way) failed before and passes after: removal of a retired bundle now ignores paths that vanish
+underneath it, still propagates every other error, and must end with the path gone; recovery treats
+a retired directory that has already vanished as finished. Reviewed and found sound: ownership
+re-check under the lock, no symlink following, mount and loop checks before recovery removal,
+single release, lock-timeout leaves the bundle intact.
+
 ## 7. Remaining issues / not verified
 
 * The reaper's periodic listing is not under the lock: a bundle renamed between `readdir` and
