@@ -68,6 +68,9 @@ and was not met exactly by `fs.cp`.
   hashes equal the production Canary record). Residue after every group: 0
   containers / processes / loops / veth / netns / iptables rules; the original base
   image's metadata fingerprint unchanged.
+* All of the above (format, lint, typecheck, Windows and Linux suites, the five real-gVisor groups
+  and the copier tests as root) were rerun on the final tip of this branch with the same
+  results (Windows 3 239 passed; Linux 3 308 passed; real gVisor 15 + 5 + 4 + 1 + 13 passed).
 * **Not run:** the real temporary-database suite and the M11/M12 combined harness
   (they need a tenant PostgreSQL cluster and a maintainer-written host attestation;
   the tenant cluster was disposed of earlier).
