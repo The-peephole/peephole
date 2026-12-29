@@ -325,6 +325,7 @@ interface Cmd {
   rc: number | null
 }
 let segs: Seg[] = []
+let allocationErrors: string[] = []
 let cmds: Cmd[] = []
 const jobContext = new AsyncLocalStorage<string>()
 async function timed<T>(seg: string, fn: () => Promise<T>): Promise<T> {
@@ -613,7 +614,21 @@ async function main(): Promise<void> {
       })
       const sandbox: SandboxProvisioner = {
         allocate: async (jobId) => {
-          const ws = await timed("allocate", () => sandboxInner.allocate(jobId))
+          const ws = await timed("allocate", () =>
+            sandboxInner.allocate(jobId),
+          ).catch((error: unknown) => {
+            // The worker reduces any allocation failure to RUNNER_UNAVAILABLE and drops
+            // the message; keep a bounded, secret-free copy for diagnosis.
+            const text =
+              error instanceof Error
+                ? `${error.name}: ${error.message}`
+                : String(error)
+            allocationErrors.push(text.slice(0, 300))
+            if (error instanceof AggregateError)
+              for (const inner of error.errors.slice(0, 3))
+                allocationErrors.push(`  inner: ${String(inner).slice(0, 200)}`)
+            throw error
+          })
           const originalDestroy = ws.destroy.bind(ws)
           ws.destroy = () =>
             jobContext.run(jobId, () => timed("destroy", originalDestroy))
@@ -716,6 +731,7 @@ async function main(): Promise<void> {
       const name = `${spec.mode}-W${String(spec.workers)}xR${String(spec.requests)}${spec.label ? `-${spec.label}` : ""}`
       segs = []
       cmds = []
+      allocationErrors = []
       const fromSample = samples.length
       const worker = buildWorker(spec.mode)
       const stop = new AbortController()
@@ -907,6 +923,7 @@ async function main(): Promise<void> {
           allowedCpus: [...new Set(win.map((x) => x.allowed).filter(Boolean))],
         },
         workerErrors: errors.slice(0, 3),
+        allocationErrors: allocationErrors.slice(0, 6),
         residue: after,
         residueClean: clean(after),
       })
