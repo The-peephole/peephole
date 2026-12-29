@@ -554,6 +554,33 @@ async function main(): Promise<void> {
       },
     })
     const control = composition.controlPlane
+    // Label "distinct": every request is admitted by a control plane with its own runner
+    // version, so each gets a different cache key (same build content, no cache sharing).
+    // Used as the no-reuse control for the worker-side cache recheck.
+    const distinctControls = new Map<number, typeof control>()
+    const admissionControl = (spec: { label: string }, index: number) => {
+      if (spec.label !== "distinct") return control
+      let existing = distinctControls.get(index)
+      if (!existing) {
+        existing = composePostgresControlPlane({
+          database,
+          planResolver: { resolve: async () => PRODUCTION_SMOKE_BUILD_PLAN },
+          artifactSigner: new HmacPreviewArtifactSigner(
+            "peephole.run",
+            "p1b-test-signing-secret-with-at-least-32-bytes",
+          ),
+          controlPlane: { runnerVersion: `runner-d${String(index)}` },
+          quota: {
+            perUser: 10_000,
+            perIp: 10_000,
+            perUserRepository: 10_000,
+            windowMs: 60_000,
+          },
+        }).controlPlane
+        distinctControls.set(index, existing)
+      }
+      return existing
+    }
     log({
       kind: "start",
       runId,
@@ -761,7 +788,7 @@ async function main(): Promise<void> {
         Array.from({ length: spec.requests }, async (_u, index) => {
           const who = requester(seq++)
           const tReq = Date.now()
-          const created = await control.create(
+          const created = await admissionControl(spec, index).create(
             { repository: REPO, contractVersion: "static-v1" },
             `p1b-${runId}-${String(order)}-${String(index)}`,
             who,
@@ -882,6 +909,12 @@ async function main(): Promise<void> {
         writebackAtEndMb,
         flushSeconds,
         failed: jobs.filter((j) => j.status !== "ready").length,
+        // jobs finished without a sandbox of their own (worker-side cache reuse)
+        cacheReuse:
+          spec.mode === "instr"
+            ? jobs.filter((j) => j.status === "ready").length -
+              (byType.allocate?.length ?? 0)
+            : null,
         jobs,
         segMs: Object.fromEntries(
           Object.entries(byType).map(([k, v]) => [
