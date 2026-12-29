@@ -22,6 +22,7 @@ import type {
 } from "../services/preview-worker/gvisor/processRunner"
 import type { BuildPlan, PreviewRequester } from "../types/preview"
 import { FakeSandboxDiskManager } from "./fakeSandboxDiskManager"
+import { portableRootfsCopier } from "./support/portableRootfsCopier"
 
 /**
  * Proves services/production/server.ts's wiring choice -- composing
@@ -149,6 +150,7 @@ describe("composeProductionWorker", () => {
 
     const worker = composeProductionWorker(control, {
       baseRootfsImage,
+      rootfsCopier: portableRootfsCopier,
       bundlesRootDir,
       artifactStorageDir: storageDir,
       processRunner,

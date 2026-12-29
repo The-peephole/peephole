@@ -12,7 +12,10 @@ import type { GeneratedSecretFilesystem } from "./generatedSecretFilesystem"
 import type { DatabaseCredentialFilesystem } from "./databaseCredentialFilesystem"
 import type { UserEnvironmentFilesystem } from "./userEnvironmentFilesystem"
 import type { UserEnvironmentSource } from "../../user-environment/userEnvironmentBroker"
-import { GVisorSandboxProvisioner } from "./gvisorSandboxProvisioner"
+import {
+  GVisorSandboxProvisioner,
+  type GVisorSandboxProvisionerOptions,
+} from "./gvisorSandboxProvisioner"
 import type { VethNatNetworkProvisioner } from "./networkNamespace"
 import type { ProcessRunner } from "./processRunner"
 import { RunscCommandRunner } from "./runscCommandRunner"
@@ -30,6 +33,8 @@ export interface ComposeProductionBackendRuntimeOptions {
   networkProvisioner?: VethNatNetworkProvisioner
   resolveDnsConfig?: typeof resolveDnsConfig
   diskManager?: SandboxDiskManager
+  /** Portable-test seam; production copies the base rootfs with `cp -a`. */
+  rootfsCopier?: GVisorSandboxProvisionerOptions["rootfsCopier"]
   installTimeoutMs?: number
   readinessTimeoutMs?: number
   /** Hard OS-process backstop, independent of and longer than the control
@@ -106,6 +111,7 @@ export function composeProductionBackendRuntime(
     processRunner: options.processRunner,
     networkProvisioner: options.networkProvisioner,
     diskManager: options.diskManager,
+    rootfsCopier: options.rootfsCopier,
   })
   const installRunner = new RunscCommandRunner({
     network: "sandbox",
