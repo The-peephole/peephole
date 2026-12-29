@@ -1,0 +1,19 @@
+# P3 preparation — what observability exists today (inventory only)
+
+Read from the source on `main`; nothing here is implemented or changed. P3 (observability) has not started.
+
+| Area | What exists | Gap |
+| --- | --- | --- |
+| Logging | `console.info/error/log` with a `[peephole]` prefix in `services/production/server.ts` (startup, shutdown, worker-loop `onError`, cleanup retry); `services/preview-api/githubGateway.ts` takes a `log` option; control planes log recognised GitHub upstream failures with safe metadata only | unstructured text, no levels or correlation ids, no request id on HTTP, only a handful of call sites |
+| Error hooks | every worker loop accepts `onError(error)` (preview, backend runtime, full-stack); the loops swallow by default | only wired to `console.error`; nothing aggregated |
+| Safe diagnostics | `services/backend-runtime-api/diagnostics.ts`: fixed enumerations of failure stages and cleanup codes (never exception text or output) | backend runtime only; static and full-stack previews expose just `errorCode` |
+| Durable state | PostgreSQL rows: `peephole_preview_jobs` (`status`, `cache_status`, `created_at`, `updated_at`, `error_code`), the queue (`attempts`, `lease_*`), quota counters, `peephole_fullstack_*` | phase timing and queue wait are derivable by query but not recorded per phase |
+| Health | `GET /healthz` in `services/preview-api/nodeHttpServer.ts` | liveness only; no readiness (database, runsc, disk) endpoint |
+| Metrics | none in product code | no counters/histograms; no export endpoint |
+| Tracing | none | no trace context across API → queue → worker → sandbox |
+| Measurement tooling (not product) | `scripts/perf/p1bBench.ts`: timing decorators on every port, a timing `ProcessRunner`, per-job context, host samplers (CPU, PSI, disk, dirty pages) | useful as a model for which spans/metrics matter; test hosts only |
+| Safety constraints for any future logging | never log secrets, tokens, user environment values, archive contents or raw process output | to be encoded as a redaction/allowlist rule before adding fields |
+
+Suggested first questions for P3 (not decided): which of job latency per phase, queue wait, cache reuse count, sandbox
+allocations, disk pressure and cleanup failures are needed first; whether to add a request/job correlation id before
+any exporter; and a readiness endpoint distinct from `/healthz`.
