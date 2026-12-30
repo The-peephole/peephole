@@ -18,14 +18,14 @@ Last verified: 2026-12-30 against `main` = `94dc11b` (v0.3.1 line). Rules: `AGEN
 
 ## Remaining work, in suggested order
 
-| #   | Item                   | Scope today                                                                                                                                      | Risk       |
-| --- | ---------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ | ---------- |
-| 1   | P3A-1d                 | Merged (#86). Follow-up: no metrics/readiness endpoint yet (snapshot only logged at shutdown).                                                   | done       |
-| 2   | Cache lifecycle        | In the Draft PR above. Capacity limits and job/quota row purging are not covered.                                                                | low        |
-| 3   | Reclamation gaps       | Periodic reaper does not retry a failed `.peephole-destroying-*` removal; its unlocked listing can fail closed once. Needs real-gVisor evidence. | medium     |
-| 4   | Readiness endpoint     | `/healthz` is liveness only; add `/readyz` (database, runsc, disk). Design first.                                                                | low-medium |
-| 5   | P2D Stage 2            | Shared in-flight build execution; designed only (`docs/P2D_*`). Large, security-relevant. Do not start before 1-3.                               | high       |
-| 6   | Host/verification debt | Real temp-DB suite and M11/M12 combined harness not re-run since P2; follow-ups F-1..F-8 (see below).                                            | n/a        |
+| #   | Item                   | Scope today                                                                                                                                                       | Risk       |
+| --- | ---------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------- |
+| 1   | P3A-1d                 | Merged (#86). Follow-up: no metrics/readiness endpoint yet (snapshot only logged at shutdown).                                                                    | done       |
+| 2   | Cache lifecycle        | In the Draft PR above. Capacity limits and job/quota row purging are not covered.                                                                                 | low        |
+| 3   | Reclamation gaps       | Periodic reaper does not retry a failed `.peephole-destroying-*` removal; its unlocked listing can fail closed once. Needs real-gVisor evidence.                  | medium     |
+| 4   | Readiness endpoint     | `/readyz` exists but only pings the database. Design proposal in `docs/READINESS_DESIGN.md` (Draft PR); needs the owner to answer its open questions before code. | low-medium |
+| 5   | P2D Stage 2            | Shared in-flight build execution; designed only (`docs/P2D_*`). Large, security-relevant. Do not start before 1-3.                                                | high       |
+| 6   | Host/verification debt | Real temp-DB suite and M11/M12 combined harness not re-run since P2; follow-ups F-1..F-8 (see below).                                                             | n/a        |
 
 ## Host and environment (checked 2026-12-30, read-only)
 
