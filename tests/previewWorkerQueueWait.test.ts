@@ -9,7 +9,10 @@ import type {
 import {
   composeWorkerObservability,
   createDropOnBackpressureWriter,
+  projectWorkerLogEvent,
 } from "../services/production/workerObservability"
+import { createWorkerJobLogger } from "../services/preview-worker/workerLog"
+import { Writable } from "node:stream"
 import type { BuildPlan, QueuedPreviewJob } from "../types/preview"
 
 const repository = {
@@ -248,5 +251,182 @@ describe("production observability composition", () => {
     ).rejects.toThrow("worker crashed")
     expect(plainQueue.calls).toEqual(["lease", "release"])
     expect(loudQueue.calls).toEqual(plainQueue.calls)
+  })
+})
+
+describe("what the production sink writes (defence contract)", () => {
+  it("passes every event the real logger can emit through unchanged", () => {
+    const seen: unknown[] = []
+    const log = createWorkerJobLogger("job-1", {
+      sink: (e) => seen.push(structuredClone(e)),
+    })
+    log.jobStarted(12)
+    log.jobStarted()
+    log.cacheRecheck("reused")
+    log.sandboxAllocated(0)
+    for (const phase of ["fetch", "install", "build", "publish"] as const) {
+      log.phaseFinished(phase, "ok", 0)
+      log.phaseFinished(phase, "failed", 0)
+    }
+    log.jobCompleted(0)
+    log.jobFailed("RUNNER_TIMEOUT", 0)
+    log.jobFailed("not-a-code" as never, 0)
+    log.cleanupFinished("ok", 0)
+    log.cleanupFinished("failed", 0)
+    log.leaseAcquired(2, true, false)
+    for (const o of ["ok", "lost", "error"] as const) log.leaseRenewed(o, 1)
+    for (const o of [
+      "acknowledged",
+      "acknowledge_lost",
+      "released",
+      "release_lost",
+      "release_failed",
+    ] as const) {
+      log.leaseFinished(o, 0, 1)
+    }
+    expect(seen.length).toBeGreaterThan(20)
+    for (const event of seen) {
+      expect(projectWorkerLogEvent(event)).toEqual(event)
+    }
+  })
+
+  it("drops everything outside the allowlist from an event that only carries the schema", () => {
+    const lines: string[] = []
+    const obs = composeWorkerObservability({ write: (l) => lines.push(l) })
+    obs.sink({
+      schema: "peephole.worker-log.v1",
+      event: "job_failed",
+      correlationId: "job-1",
+      errorCode: "BUILD_FAILED",
+      durationMs: 5,
+      token: "ghp_secret",
+      message: "failed in /home/runner/work",
+      stack: "Error: at x",
+      env: { KEY: "value" },
+      phase: "../../etc/passwd",
+      outcome: { toString: "x" },
+      attempt: -3,
+      recovered: "yes",
+    } as never)
+    expect(lines).toHaveLength(1)
+    expect(JSON.parse(lines[0] as string)).toEqual({
+      schema: "peephole.worker-log.v1",
+      event: "job_failed",
+      correlationId: "job-1",
+      errorCode: "BUILD_FAILED",
+      durationMs: 5,
+    })
+    expect(lines[0]).not.toMatch(/ghp_|home|stack|passwd|KEY/)
+  })
+
+  it("replaces an unsafe correlation id and drops invalid numbers", () => {
+    const out = projectWorkerLogEvent({
+      schema: "peephole.worker-log.v1",
+      event: "lease_finished",
+      correlationId: "https://x.test/?token=abc def",
+      leaseOutcome: "released",
+      durationMs: -1,
+      queueWaitMs: Number.NaN,
+    })
+    expect(out).toEqual({
+      schema: "peephole.worker-log.v1",
+      event: "lease_finished",
+      correlationId: "invalid-job-id",
+      leaseOutcome: "released",
+    })
+    expect(projectWorkerLogEvent({ schema: "peephole.worker-log.v1" })).toBe(
+      undefined,
+    )
+  })
+})
+
+describe("a failing stdout never reaches the job", () => {
+  const event = {
+    schema: "peephole.worker-log.v1",
+    event: "job_completed",
+    correlationId: "job-1",
+  } as const
+
+  function brokenPipe(): Writable {
+    return new Writable({
+      write(_chunk, _encoding, callback) {
+        callback(Object.assign(new Error("write EPIPE"), { code: "EPIPE" }))
+      },
+    })
+  }
+
+  it("an asynchronous stream error is absorbed and later lines are dropped", async () => {
+    const uncaught: unknown[] = []
+    const onUncaught = (error: unknown) => uncaught.push(error)
+    process.on("uncaughtException", onUncaught)
+    try {
+      const writer = createDropOnBackpressureWriter(brokenPipe())
+      writer("first")
+      await new Promise((resolve) => setTimeout(resolve, 30))
+      writer("second")
+      writer("third")
+      await new Promise((resolve) => setTimeout(resolve, 30))
+      expect(uncaught).toEqual([])
+      expect(writer.dropped()).toBe(2)
+    } finally {
+      process.off("uncaughtException", onUncaught)
+    }
+  })
+
+  it("a destroyed stream, a throwing write and a stream without listeners are absorbed", () => {
+    const destroyed = new Writable({ write: (_c, _e, cb) => cb() })
+    destroyed.destroy()
+    const a = createDropOnBackpressureWriter(destroyed)
+    a("x")
+    expect(a.dropped()).toBe(1)
+    const b = createDropOnBackpressureWriter({
+      write: () => {
+        throw new Error("EPIPE")
+      },
+    })
+    expect(() => b("x")).not.toThrow()
+    expect(b.dropped()).toBe(1)
+    const c = createDropOnBackpressureWriter({ write: () => true })
+    expect(() => c("x")).not.toThrow()
+    expect(c.dropped()).toBe(0)
+  })
+
+  it("the job, the lease and the release behave exactly as without logging", async () => {
+    const uncaught: unknown[] = []
+    const onUncaught = (error: unknown) => uncaught.push(error)
+    process.on("uncaughtException", onUncaught)
+    try {
+      const obs = composeWorkerObservability({
+        write: createDropOnBackpressureWriter(brokenPipe()),
+      })
+      const okQueue = new FakeQueue({ job, attempts: 1, queueWaitMs: 3 })
+      const okLoop = new PreviewWorkerLoop(
+        okQueue,
+        { run: async () => undefined },
+        { workerId: "worker-1", log: obs.sink },
+      )
+      await expect(okLoop.runOnce()).resolves.toBe(true)
+      expect(okQueue.calls).toEqual(["lease", "acknowledge"])
+
+      const failQueue = new FakeQueue({ job, attempts: 1 })
+      const failLoop = new PreviewWorkerLoop(
+        failQueue,
+        {
+          run: async () => {
+            throw new Error("worker crashed")
+          },
+        },
+        { workerId: "worker-1", log: obs.sink },
+      )
+      await expect(failLoop.runOnce()).rejects.toThrow("worker crashed")
+      expect(failQueue.calls).toEqual(["lease", "release"])
+      obs.logSnapshot()
+      obs.sink(event)
+      await new Promise((resolve) => setTimeout(resolve, 30))
+      expect(uncaught).toEqual([])
+      expect(obs.metrics.snapshot().counters.lease_total.acknowledged).toBe(1)
+    } finally {
+      process.off("uncaughtException", onUncaught)
+    }
   })
 })

@@ -70,6 +70,11 @@ Run from a clean checkout of the branch (`npm ci` first):
   destroys race otherwise (P2C). Known gap: the periodic reaper does not retry a failed removal.
 - Serialize network reaper inspection with normal teardown. Do not weaken the guards to make a test pass.
 - Instrumentation (logs/metrics) must never change job outcome, queue state, lease ownership or release.
+- Lessons from the PR #86 review (missed by CI): a stream you write to directly needs an `'error'` listener
+  (an unhandled EPIPE is an uncaught exception; `console.*` hides this, `process.stdout.write` does not) and
+  must drop, never wait, under back-pressure. A log sink writes a projection of allowlisted fields, not the
+  object it was handed. Time across machines is measured on one clock (the database's), never a worker's.
+  Comments and PR text that promise "cannot delay/throw/leak" must be backed by a test that tries to break them.
 
 ## Style
 
