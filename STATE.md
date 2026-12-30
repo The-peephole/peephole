@@ -13,28 +13,30 @@ Last verified: 2026-12-30 against `main` = `94dc11b` (v0.3.1 line). Rules: `AGEN
 
 ## In flight
 
-- Draft PR cache lifecycle: bounded purge of expired `peephole_preview_artifacts` rows (`docs/CACHE_LIFECYCLE.md`).
-  Do not merge without the owner's order.
+- Draft PR periodic sweep of retired sandbox bundles (`reapRetiredAllocations`). Do not merge without the owner's order.
 
 ## Remaining work, in suggested order
 
-| #   | Item                   | Scope today                                                                                                                                      | Risk       |
-| --- | ---------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ | ---------- |
-| 1   | P3A-1d                 | Merged (#86). Follow-up: no metrics/readiness endpoint yet (snapshot only logged at shutdown).                                                   | done       |
-| 2   | Cache lifecycle        | In the Draft PR above. Capacity limits and job/quota row purging are not covered.                                                                | low        |
-| 3   | Reclamation gaps       | Periodic reaper does not retry a failed `.peephole-destroying-*` removal; its unlocked listing can fail closed once. Needs real-gVisor evidence. | medium     |
-| 4   | Readiness endpoint     | `/healthz` is liveness only; add `/readyz` (database, runsc, disk). Design first.                                                                | low-medium |
-| 5   | P2D Stage 2            | Shared in-flight build execution; designed only (`docs/P2D_*`). Large, security-relevant. Do not start before 1-3.                               | high       |
-| 6   | Host/verification debt | Real temp-DB suite and M11/M12 combined harness not re-run since P2; follow-ups F-1..F-8 (see below).                                            | n/a        |
+| #   | Item                   | Scope today                                                                                                                                                                                                                                                                                                                                             | Risk       |
+| --- | ---------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------- |
+| 1   | P3A-1d                 | Merged (#86). Follow-up: no metrics/readiness endpoint yet (snapshot only logged at shutdown).                                                                                                                                                                                                                                                          | done       |
+| 2   | Cache lifecycle        | In the Draft PR above. Capacity limits and job/quota row purging are not covered.                                                                                                                                                                                                                                                                       | low        |
+| 3   | Reclamation gaps       | Retired (`.peephole-destroying-*`) bundles are now retried every maintenance tick (this branch); the real gVisor sandbox and golden-path suites passed with no residue. Still open: the runsc `null-netns` mount outlives all containers (one per state root, harmless, F-4), network/user-env reaper behaviour under injected failures on a real host. | low-medium |
+| 4   | Readiness endpoint     | `/healthz` is liveness only; add `/readyz` (database, runsc, disk). Design first.                                                                                                                                                                                                                                                                       | low-medium |
+| 5   | P2D Stage 2            | Shared in-flight build execution; designed only (`docs/P2D_*`). Large, security-relevant. Do not start before 1-3.                                                                                                                                                                                                                                      | high       |
+| 6   | Host/verification debt | Real temp-DB suite and M11/M12 combined harness not re-run since P2; follow-ups F-1..F-8 (see below).                                                                                                                                                                                                                                                   | n/a        |
 
-## Host and environment (checked 2026-12-30, read-only)
+## Host and environment (checked 2026-12-31)
 
-- Windows 11 host; WSL2 Ubuntu-24.04 (10 GB). In WSL: no `node`, and `runsc` not found in `/usr/local/bin`
-  or `PATH`. The WSL repo copy is at an older commit. Real gVisor and Postgres suites cannot run until
-  Node and runsc are restored; that is a system change and needs the owner's approval.
-- `scripts/gvisor/install-runsc.sh` was stale (404 paths, no helper directory, unpinned); the fix is in a Draft PR
-  (pinned release, SHA-512 check, safe extraction, versioned install, no overwrite without `--force`).
-- Windows CI parity: `npm ci`, format, lint, typecheck, `npm test`, `npm run build` all pass on a clean clone.
+- Windows 11 host; WSL2 Ubuntu-24.04 (10 GB). Linux Node 24.20 is under `~/peephole-lab/toolchains` (PATH only), a
+  SHA-512-verified runsc release-20261228.0 under `~/peephole-lab/p0c2a/extract` (used without installing), a disposable
+  Postgres 18 cluster `pgtest` (127.0.0.1:5434, normally stopped). Nothing is installed system-wide.
+- Verified on Linux at `80bbe45`: format, lint, typecheck, `npm test` (3454 passed), PostgreSQL integration suites
+  (44 passed), real gVisor `realGvisorSandbox` (15/15) and `realGvisorGoldenPath` (1/1) with no residue.
+- `scripts/gvisor/install-runsc.sh` is fixed (#88: pinned, checksum, safe extract, versioned install); a system-wide
+  install has not been run and needs approval.
+- Real runs use root, one sandbox at a time, `wsl-pro` stopped, a temporary `ip_forward`, and before/after host
+  snapshots; the M12 and combined harnesses have not been re-run.
 
 ## Known follow-ups not fixed (from earlier evidence)
 

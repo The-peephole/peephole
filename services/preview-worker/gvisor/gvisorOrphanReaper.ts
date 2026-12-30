@@ -56,7 +56,17 @@ export class GVisorOrphanReaper {
 
   /** Periodic age-gated reconciliation. */
   async reap(): Promise<string[]> {
-    return this.reconcile(false)
+    // A bundle retired by a failed destroy keeps its bytes until it is removed;
+    // retry it every tick, but never let it block container reconciliation.
+    let retiredFailure: unknown
+    try {
+      await this.diskManager.reapRetiredAllocations?.()
+    } catch (error) {
+      retiredFailure = error
+    }
+    const reaped = await this.reconcile(false)
+    if (retiredFailure !== undefined) throw retiredFailure
+    return reaped
   }
 
   /** Startup gate: no new worker allocation may start until this completes. */
