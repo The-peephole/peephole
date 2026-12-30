@@ -184,8 +184,15 @@ describe.skipIf(!toolsAvailable)(
           (dir) => rm(path.join(dir, "gvisor-bin/runsc-netgofer")),
         ],
         [
-          "extra file",
-          (dir) => writeFile(path.join(dir, "gvisor-bin/extra"), "x"),
+          "extra executable helper",
+          (dir) =>
+            writeFile(path.join(dir, "gvisor-bin/extra"), "#!/bin/sh\n", {
+              mode: 0o755,
+            }),
+        ],
+        [
+          "stray top-level file",
+          (dir) => writeFile(path.join(dir, "stray.txt"), "x"),
         ],
         [
           "runsc not executable",
