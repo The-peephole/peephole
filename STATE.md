@@ -9,24 +9,23 @@ Last verified: 2026-12-30 against `main` = `94dc11b` (v0.3.1 line). Rules: `AGEN
   (M11), user-provided non-sensitive config (M12-A/B, default-off). Details: `CODEX.md`, `docs/DECISIONS.md`.
 - Performance work P1-P2D merged: baseline harness, rootfs `cp -a`, atomic bundle retire, worker cache recheck.
 - Observability P3A-1a/1b/1c merged (#81, #82+#83): structured worker log module, wired into the worker,
-  lease lifecycle events, clock/sink failure safe. P3B-1 merged (#84): `workerMetrics.ts` aggregator. #85: this file. Inventory: `docs/P3_OBSERVABILITY_INVENTORY.md`.
+  lease lifecycle events, clock/sink failure safe. P3B-1 (#84) and P3A-1d (#86: production sink, `queueWaitMs`) merged. Inventory: `docs/P3_OBSERVABILITY_INVENTORY.md`.
 
 ## In flight
 
-- Draft PR P3A-1d: production sink + `WorkerMetrics` wiring and `queueWaitMs` from the Postgres queue
-  (database clock; first attempt since enqueue, retry since it became available, recovery since lease expiry).
-  Needs owner review; do not merge without the owner's order.
+- Draft PR cache lifecycle: bounded purge of expired `peephole_preview_artifacts` rows (`docs/CACHE_LIFECYCLE.md`).
+  Do not merge without the owner's order.
 
 ## Remaining work, in suggested order
 
-| #   | Item                                    | Scope today                                                                                                                                                                                                                                                                                                                                                             | Risk       |
-| --- | --------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------- |
-| 1   | P3A-1d: production sink + `queueWaitMs` | Implemented in the Draft PR (see In flight). Follow-up: no metrics/readiness endpoint yet (snapshot is only logged at shutdown).                                                                                                                                                                                                                                        | in review  |
-| 2   | Cache lifecycle                         | Reads ignore expired `peephole_preview_artifact_cache` rows, but nothing deletes them (the only `DELETE`s are queue rows and production artifacts). Expired production artifacts are already reaped (`listExpired`/`deleteIfStillExpired`). Add a bounded purge of expired cache rows; check a cache hit whose artifact was reaped. No size cap exists. (about 3 files) | low        |
-| 3   | Reclamation gaps                        | Periodic reaper does not retry a failed `.peephole-destroying-*` removal; its unlocked listing can fail closed once. Needs real-gVisor evidence.                                                                                                                                                                                                                        | medium     |
-| 4   | Readiness endpoint                      | `/healthz` is liveness only; add `/readyz` (database, runsc, disk). Design first.                                                                                                                                                                                                                                                                                       | low-medium |
-| 5   | P2D Stage 2                             | Shared in-flight build execution; designed only (`docs/P2D_*`). Large, security-relevant. Do not start before 1-3.                                                                                                                                                                                                                                                      | high       |
-| 6   | Host/verification debt                  | Real temp-DB suite and M11/M12 combined harness not re-run since P2; follow-ups F-1..F-8 (see below).                                                                                                                                                                                                                                                                   | n/a        |
+| #   | Item                   | Scope today                                                                                                                                      | Risk       |
+| --- | ---------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ | ---------- |
+| 1   | P3A-1d                 | Merged (#86). Follow-up: no metrics/readiness endpoint yet (snapshot only logged at shutdown).                                                   | done       |
+| 2   | Cache lifecycle        | In the Draft PR above. Capacity limits and job/quota row purging are not covered.                                                                | low        |
+| 3   | Reclamation gaps       | Periodic reaper does not retry a failed `.peephole-destroying-*` removal; its unlocked listing can fail closed once. Needs real-gVisor evidence. | medium     |
+| 4   | Readiness endpoint     | `/healthz` is liveness only; add `/readyz` (database, runsc, disk). Design first.                                                                | low-medium |
+| 5   | P2D Stage 2            | Shared in-flight build execution; designed only (`docs/P2D_*`). Large, security-relevant. Do not start before 1-3.                               | high       |
+| 6   | Host/verification debt | Real temp-DB suite and M11/M12 combined harness not re-run since P2; follow-ups F-1..F-8 (see below).                                            | n/a        |
 
 ## Host and environment (checked 2026-12-30, read-only)
 

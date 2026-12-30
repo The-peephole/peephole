@@ -8,6 +8,62 @@ interface ArtifactRow extends QueryResultRow {
   expires_at: Date | string
 }
 
+export interface ArtifactCachePurgeOptions {
+  /** Rows expired for at least this long are removable. Absorbs clock skew. */
+  graceMs?: number
+  /** Rows deleted per statement. */
+  batchSize?: number
+  /** Statements per call, so one maintenance tick does bounded work. */
+  maxBatches?: number
+  now?: () => Date
+}
+
+export const DEFAULT_CACHE_PURGE_GRACE_MS = 60 * 60 * 1000
+const DEFAULT_PURGE_BATCH_SIZE = 500
+const DEFAULT_PURGE_MAX_BATCHES = 20
+
+/**
+ * Deletes cache rows that expired at least `graceMs` ago, in bounded batches.
+ * Only the cache_key -> artifact mapping is removed; artifact files and the
+ * production artifact rows are owned by the artifact host reaper. A row is
+ * never needed after it expires (`get` already ignores it), so removing it is
+ * invisible to lookups; the grace period only absorbs clock skew.
+ */
+export async function purgeExpiredPreviewArtifacts(
+  cache: Pick<PostgresPreviewArtifactCache, "deleteExpiredBatch">,
+  options: ArtifactCachePurgeOptions = {},
+): Promise<number> {
+  const graceMs = validInteger(options.graceMs, DEFAULT_CACHE_PURGE_GRACE_MS, 0)
+  const batchSize = validInteger(options.batchSize, DEFAULT_PURGE_BATCH_SIZE, 1)
+  const maxBatches = validInteger(
+    options.maxBatches,
+    DEFAULT_PURGE_MAX_BATCHES,
+    1,
+  )
+  const cutoff = new Date(
+    (options.now ?? (() => new Date()))().getTime() - graceMs,
+  )
+  let total = 0
+  for (let batch = 0; batch < maxBatches; batch += 1) {
+    const deleted = await cache.deleteExpiredBatch(cutoff, batchSize)
+    total += deleted
+    if (deleted < batchSize) break
+  }
+  return total
+}
+
+function validInteger(
+  value: number | undefined,
+  fallback: number,
+  min: number,
+) {
+  return typeof value === "number" &&
+    Number.isSafeInteger(value) &&
+    value >= min
+    ? value
+    : fallback
+}
+
 export class PostgresPreviewArtifactCache implements PreviewArtifactCache {
   constructor(private readonly database: PostgresDatabase) {}
 
@@ -47,5 +103,29 @@ export class PostgresPreviewArtifactCache implements PreviewArtifactCache {
       `,
       [cacheKey, artifactId, expiresAt],
     )
+  }
+
+  /**
+   * Deletes up to `limit` rows with `expires_at <= cutoff`. Rows locked by a
+   * concurrent put() are skipped (that put is refreshing them), and the
+   * expiry is re-checked on the row version that is actually deleted, so a
+   * refreshed row can never be removed. Returns the number of rows deleted.
+   */
+  async deleteExpiredBatch(cutoff: Date, limit: number): Promise<number> {
+    const result = await this.database.query(
+      `
+        DELETE FROM peephole_preview_artifacts
+        WHERE cache_key IN (
+          SELECT cache_key
+          FROM peephole_preview_artifacts
+          WHERE expires_at <= $1
+          ORDER BY expires_at ASC
+          LIMIT $2
+          FOR UPDATE SKIP LOCKED
+        ) AND expires_at <= $1
+      `,
+      [cutoff, limit],
+    )
+    return result.rowCount ?? 0
   }
 }
