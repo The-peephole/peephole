@@ -52,6 +52,44 @@ export async function purgeExpiredPreviewArtifacts(
   return total
 }
 
+/**
+ * Maintenance entry point: never throws and never logs the original error
+ * (driver messages can carry connection strings, hosts or SQL). Only a short
+ * error code, when the driver provides one, is reported; the next tick retries.
+ */
+export async function runArtifactCachePurge(
+  cache: Pick<PostgresPreviewArtifactCache, "deleteExpiredBatch">,
+  log: (line: string) => void = (line) => console.error(line),
+  options: ArtifactCachePurgeOptions = {},
+): Promise<number> {
+  try {
+    return await purgeExpiredPreviewArtifacts(cache, options)
+  } catch (error) {
+    try {
+      log(
+        `[peephole] artifact cache purge failed (code=${safeErrorCode(error)}); will retry`,
+      )
+    } catch {
+      // logging must never affect maintenance
+    }
+    return 0
+  }
+}
+
+function safeErrorCode(error: unknown): string {
+  try {
+    const code =
+      error !== null && typeof error === "object"
+        ? (error as { code?: unknown }).code
+        : undefined
+    return typeof code === "string" && /^[A-Z0-9_]{1,32}$/.test(code)
+      ? code
+      : "UNKNOWN"
+  } catch {
+    return "UNKNOWN"
+  }
+}
+
 function validInteger(
   value: number | undefined,
   fallback: number,

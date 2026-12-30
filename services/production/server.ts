@@ -21,7 +21,7 @@ import { LoopbackSandboxDiskManager } from "../preview-worker/gvisor/sandboxDisk
 import { NetworkLeaseManager } from "../preview-worker/gvisor/subnetAllocator"
 import { PreviewWorkerLoop } from "../preview-worker/workerLoop"
 import { composeWorkerObservability } from "./workerObservability"
-import { purgeExpiredPreviewArtifacts } from "../preview-api/postgres/artifactCache"
+import { runArtifactCachePurge } from "../preview-api/postgres/artifactCache"
 import { PostgresProductionArtifactStore } from "../preview-api/postgres/productionArtifactStore"
 import { PostgresPreviewQuota } from "../preview-api/postgres/quota"
 import { GitHubBackendRuntimePlanResolver } from "../backend-runtime-api/githubRuntimePlanResolver"
@@ -367,11 +367,7 @@ async function main(): Promise<void> {
       networkOrphanReaper.reap(),
       generatedSecrets.orphanReaper.reap(),
       routing.artifactHost.reap(),
-      purgeExpiredPreviewArtifacts(composition.artifacts).catch(
-        (error: unknown) => {
-          console.error("[peephole] artifact cache purge failed", error)
-        },
-      ),
+      runArtifactCachePurge(composition.artifacts),
       ...temporaryDatabaseMaintenanceTasks(temporaryDatabases),
       ...userEnvironmentMaintenanceTasks(userEnvironment),
     ])

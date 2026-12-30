@@ -21,3 +21,11 @@ Expired rows were ignored on read but never deleted, so the table grew with ever
 
 ## Not covered
 Capacity limit on live rows, purging `peephole_preview_jobs` / quota rows, and an artifact whose directory was lost from disk while its row is still live (the host would answer not found; the cache would still hit until expiry).
+
+## Database cost (measured 2026-12-31, disposable PostgreSQL 18 test cluster, 200k expired + 20k live rows)
+- The existing `peephole_preview_artifacts_expiry_idx` on `expires_at` is used: the batch picks rows with an ordered index scan, then deletes them by primary key. No new index is needed; the delete only maintains the two existing ones.
+- One 500-row batch: about 2.6 ms and 3,500 buffer hits. Draining the whole 200k backlog took about 11 s over 400 statements (about 27 ms each).
+- Bounded work per maintenance tick: at most 20 batches (10,000 rows), so a very large backlog is worked off over several ticks instead of one long statement.
+- Steady state (nothing expired): one index probe. Immediately after a mass delete and before autovacuum, the first probe still walks dead index entries (41 ms for 200k just-deleted rows); later probes do not.
+- `get()` is unaffected (primary key lookup plus the `expires_at` filter).
+- Purge failures are logged as a fixed message plus a short error code only (`runArtifactCachePurge`); driver messages, SQL and stacks are never written.
