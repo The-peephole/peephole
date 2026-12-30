@@ -218,7 +218,7 @@ describe.skipIf(!toolsAvailable)(
         await sha512(missingHelpers),
       )
       expect(result.status).not.toBe(0)
-      expect(result.out).toContain("gvisor-bin")
+      expect(result.out).toContain("no gvisor-bin/ helper directory")
       await expect(
         lstat(path.join(prefix, "lib/gvisor/20260101.0")),
       ).rejects.toThrow()
