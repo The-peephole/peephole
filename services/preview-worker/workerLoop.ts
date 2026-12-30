@@ -4,6 +4,10 @@ import type {
 } from "../preview-api/ports"
 import type { QueuedPreviewJob } from "../../types/preview"
 import type { PreviewJobRunOptions } from "./worker"
+import {
+  notifyActivity,
+  type WorkerLoopActivity,
+} from "../shared/workerActivity"
 import { createWorkerJobLogger } from "./workerLog"
 import type { WorkerLogEvent, WorkerLogLeaseOutcome } from "./workerLog"
 
@@ -22,6 +26,8 @@ export interface PreviewWorkerLoopOptions {
   onError?: (error: unknown) => void
   log?: (event: WorkerLogEvent) => void
   monotonicNow?: () => number
+  /** Readiness bookkeeping only; never affects the loop. */
+  activity?: WorkerLoopActivity
 }
 
 const DEFAULT_LEASE_MS = 210_000
@@ -47,6 +53,7 @@ export class PreviewWorkerLoop {
   private readonly onError: (error: unknown) => void
   private readonly log: ((event: WorkerLogEvent) => void) | undefined
   private readonly monotonicNow: (() => number) | undefined
+  private readonly activity: WorkerLoopActivity | undefined
 
   constructor(
     private readonly queue: PreviewQueueConsumer,
@@ -81,6 +88,7 @@ export class PreviewWorkerLoop {
     this.now = options.now ?? (() => new Date())
     this.wait = options.wait ?? waitForAbortableDelay
     this.onError = options.onError ?? (() => undefined)
+    this.activity = options.activity
     this.log = options.log
     this.monotonicNow = options.monotonicNow
   }
@@ -88,6 +96,7 @@ export class PreviewWorkerLoop {
   /** Returns true when a queue item was leased, including a released retry. */
   async runOnce(signal?: AbortSignal): Promise<boolean> {
     signal?.throwIfAborted()
+    notifyActivity(() => this.activity?.polling(this.pollIntervalMs))
     const lease = await this.queue.lease(
       this.workerId,
       this.now(),
@@ -103,6 +112,19 @@ export class PreviewWorkerLoop {
   }
 
   async runUntilStopped(signal: AbortSignal): Promise<void> {
+    const onAbort = () => notifyActivity(() => this.activity?.draining())
+    notifyActivity(() => this.activity?.started())
+    signal.addEventListener("abort", onAbort, { once: true })
+    if (signal.aborted) onAbort()
+    try {
+      await this.runLoop(signal)
+    } finally {
+      signal.removeEventListener("abort", onAbort)
+      notifyActivity(() => this.activity?.stopped())
+    }
+  }
+
+  private async runLoop(signal: AbortSignal): Promise<void> {
     while (!signal.aborted) {
       try {
         const processed = await this.runOnce(signal)
@@ -124,6 +146,7 @@ export class PreviewWorkerLoop {
     lease: PreviewQueueLease,
     shutdown?: AbortSignal,
   ): Promise<void> {
+    notifyActivity(() => this.activity?.leaseStarted(this.leaseMs))
     const controller = new AbortController()
     const signal = shutdown
       ? AbortSignal.any([shutdown, controller.signal])
@@ -147,6 +170,7 @@ export class PreviewWorkerLoop {
           this.leaseMs,
         )
         logger.leaseRenewed(renewed ? "ok" : "lost", lease.attempts)
+        if (renewed) notifyActivity(() => this.activity?.leaseRenewed())
         if (!renewed) controller.abort()
       } catch (error) {
         logger.leaseRenewed("error", lease.attempts)
@@ -205,6 +229,7 @@ export class PreviewWorkerLoop {
       throw error
     } finally {
       stopped = true
+      notifyActivity(() => this.activity?.leaseFinished())
       clearTimeout(timer)
       await renewal
     }

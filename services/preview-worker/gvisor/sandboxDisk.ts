@@ -107,6 +107,13 @@ export interface SandboxDiskManager {
    * Optional so that test doubles need not implement it.
    */
   reapRetiredAllocations?(): Promise<number>
+  /**
+   * Read-only readiness probe: would the next allocation not be refused for
+   * lack of space right now (the same hard limit + host reserve + bytes already
+   * reserved by live bundles that createAllocation() requires)? Any error
+   * answers false. Optional so that test doubles need not implement it.
+   */
+  hasAdmissionHeadroom?(): Promise<boolean>
 }
 
 export interface LoopbackSandboxDiskManagerOptions {
@@ -207,6 +214,21 @@ export class LoopbackSandboxDiskManager implements SandboxDiskManager {
     this.chownPath = options.chownPath ?? chown
     this.syncDirectory = options.syncDirectory ?? fsyncDirectory
     this.removeDirectory = options.removeDirectory ?? removeDirectoryRecursively
+  }
+
+  async hasAdmissionHeadroom(): Promise<boolean> {
+    try {
+      const bundlesRoot = await realpath(this.bundlesRootDir)
+      const reserved = await this.sumReservedOutsideBytes()
+      await assertFreeSpace(
+        bundlesRoot,
+        this.hardLimitBytes + this.minimumHostReserveBytes + reserved,
+        this.statFilesystem,
+      )
+      return true
+    } catch {
+      return false
+    }
   }
 
   async createAllocation(

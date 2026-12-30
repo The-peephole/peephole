@@ -971,6 +971,61 @@ describe("LoopbackSandboxDiskManager", () => {
       })
     })
 
+    describe("hasAdmissionHeadroom (readiness)", () => {
+      const need =
+        MIN_SANDBOX_DISK_LIMIT_BYTES + 2 * MIN_SANDBOX_DISK_LIMIT_BYTES
+
+      it("answers with the allocator's own rule: hard limit + host reserve + live reservations", async () => {
+        const plenty = manager(need + 1_000)
+        await expect(plenty.hasAdmissionHeadroom()).resolves.toBe(true)
+        const exact = manager(need)
+        await expect(exact.hasAdmissionHeadroom()).resolves.toBe(true)
+        const short = manager(need - 1)
+        await expect(short.hasAdmissionHeadroom()).resolves.toBe(false)
+        // and it agrees with what createAllocation() would do
+        await expect(
+          short.createAllocation({ expectedOutsideBytes: 0 }),
+        ).rejects.toThrow()
+        await expect(
+          exact.createAllocation({ expectedOutsideBytes: 0 }),
+        ).resolves.toBeDefined()
+      })
+
+      it("counts the bytes already reserved by live bundles", async () => {
+        let free = need + 100
+        const disks = manager(0, {
+          statFilesystem: async () => ({ bavail: free, bsize: 1, ffree: 1000 }),
+        })
+        await expect(disks.hasAdmissionHeadroom()).resolves.toBe(true)
+        await disks.createAllocation({ expectedOutsideBytes: 80 })
+        free = need + 79 // live bundles still reserve 80 bytes outside their image
+        await expect(disks.hasAdmissionHeadroom()).resolves.toBe(false)
+        free = need + 80
+        await expect(disks.hasAdmissionHeadroom()).resolves.toBe(true)
+      })
+
+      it("fails closed on a corrupt live bundle, a missing root, and never throws", async () => {
+        const disks = manager(Number.MAX_SAFE_INTEGER)
+        const live = await disks.createAllocation({ expectedOutsideBytes: 10 })
+        await expect(disks.hasAdmissionHeadroom()).resolves.toBe(true)
+        await rm(path.join(live.bundleDir, ".peephole-sandbox.json"))
+        await expect(disks.hasAdmissionHeadroom()).resolves.toBe(false)
+        await rm(bundlesRootDir, { recursive: true, force: true })
+        await expect(
+          manager(Number.MAX_SAFE_INTEGER).hasAdmissionHeadroom(),
+        ).resolves.toBe(false)
+      })
+
+      it("does not create, lock or modify anything", async () => {
+        const disks = manager(Number.MAX_SAFE_INTEGER)
+        const live = await disks.createAllocation({ expectedOutsideBytes: 10 })
+        const before = (await readdirNames(bundlesRootDir)).sort()
+        await disks.hasAdmissionHeadroom()
+        expect((await readdirNames(bundlesRootDir)).sort()).toEqual(before)
+        await expect(lstat(live.bundleDir)).resolves.toMatchObject({})
+      })
+    })
+
     it("still fails closed on a corrupt live bundle while another one is retired", async () => {
       const disks = manager()
       const live = await disks.createAllocation({ expectedOutsideBytes: 10 })

@@ -13,6 +13,7 @@ import {
   HttpIngressError,
   NodePreviewApiServer,
 } from "../services/preview-api/nodeHttpServer"
+import { ReadinessProbe } from "../services/production/readiness"
 import type { BuildPlan, PreviewRequester } from "../types/preview"
 
 const repository = {
@@ -87,6 +88,51 @@ describe("NodePreviewApiServer", () => {
     await expect(health.json()).resolves.toEqual({ ok: true })
     expect(readiness.status).toBe(503)
     await expect(readiness.json()).resolves.toEqual({ ready: false })
+  })
+
+  it("serves /readyz from the readiness probe with the unchanged public body, and does not gate reads", async () => {
+    let healthy = true
+    const probe = new ReadinessProbe({
+      checks: [{ name: "disk", run: () => healthy }],
+      cacheMs: 0,
+      log: () => undefined,
+    })
+    const server = createTestServer({ isReady: () => probe.isReady() })
+    servers.push(server)
+    const baseUrl = await listen(server)
+
+    const up = await fetch(`${baseUrl}/readyz`)
+    expect(up.status).toBe(200)
+    await expect(up.json()).resolves.toEqual({ ready: true })
+
+    healthy = false
+    const down = await fetch(`${baseUrl}/readyz`)
+    expect(down.status).toBe(503)
+    const body = await down.json()
+    expect(body).toEqual({ ready: false }) // no check names, reasons or sizes in a public response
+
+    // liveness and read routes keep working while the process is not ready
+    const health = await fetch(`${baseUrl}/healthz`)
+    expect(health.status).toBe(200)
+    await expect(health.json()).resolves.toEqual({ ok: true })
+    const unknownJob = await fetch(`${baseUrl}/v1/preview-jobs/does-not-exist`)
+    expect(unknownJob.status).not.toBe(503)
+  })
+
+  it("answers /readyz not ready immediately once shutdown begins", async () => {
+    const probe = new ReadinessProbe({
+      checks: [{ name: "database", run: () => true }],
+      log: () => undefined,
+    })
+    const server = createTestServer({ isReady: () => probe.isReady() })
+    servers.push(server)
+    const baseUrl = await listen(server)
+    expect((await fetch(`${baseUrl}/readyz`)).status).toBe(200)
+    probe.setShuttingDown()
+    const draining = await fetch(`${baseUrl}/readyz`)
+    expect(draining.status).toBe(503)
+    await expect(draining.json()).resolves.toEqual({ ready: false })
+    expect((await fetch(`${baseUrl}/healthz`)).status).toBe(200)
   })
 
   it("rejects invalid content types, JSON, oversized bodies, and methods", async () => {
@@ -222,7 +268,7 @@ describe("NodePreviewApiServer", () => {
 
 function createTestServer(
   options: {
-    isReady?: () => boolean
+    isReady?: () => boolean | Promise<boolean>
     maxBodyBytes?: number
     resolveRequester?: () => PreviewRequester
     beginGitHubAuth?: () => Promise<string>

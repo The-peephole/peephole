@@ -22,6 +22,16 @@ import { NetworkLeaseManager } from "../preview-worker/gvisor/subnetAllocator"
 import { PreviewWorkerLoop } from "../preview-worker/workerLoop"
 import { composeWorkerObservability } from "./workerObservability"
 import { runArtifactCachePurge } from "../preview-api/postgres/artifactCache"
+import { WorkerLoopActivityTracker } from "../shared/workerActivity"
+import {
+  MaintenanceHeartbeat,
+  ReadinessProbe,
+  databaseCheck,
+  diskCheck,
+  maintenanceCheck,
+  workerFamilyCheck,
+  type ReadinessCheck,
+} from "./readiness"
 import { PostgresProductionArtifactStore } from "../preview-api/postgres/productionArtifactStore"
 import { PostgresPreviewQuota } from "../preview-api/postgres/quota"
 import { GitHubBackendRuntimePlanResolver } from "../backend-runtime-api/githubRuntimePlanResolver"
@@ -296,6 +306,32 @@ async function main(): Promise<void> {
   // Off unless explicitly enabled; it also self-disables unless the token is
   // proven public-only (see docs/GITHUB_API_REQUEST_OPTIMIZATION.md).
   const githubGateway = createConfiguredGitHubGateway(process.env)
+  // Readiness (docs/READINESS_DESIGN.md): only the loops constructed below are
+  // checked; the trackers are handed to those loops further down.
+  const staticActivity = Array.from(
+    { length: productionConfig.workerConcurrency },
+    () => new WorkerLoopActivityTracker(),
+  )
+  const backendActivity = new WorkerLoopActivityTracker()
+  const fullStackActivity = new WorkerLoopActivityTracker()
+  const maintenanceHeartbeat = new MaintenanceHeartbeat()
+  const readiness = new ReadinessProbe({
+    checks: [
+      databaseCheck([
+        () => composition.isReady(),
+        () => fullStackComposition.isReady(),
+      ]),
+      diskCheck(diskManager),
+      workerFamilyCheck("static", staticActivity),
+      workerFamilyCheck("backend", [backendActivity]),
+      workerFamilyCheck("fullstack", [fullStackActivity]),
+      maintenanceCheck(
+        maintenanceHeartbeat,
+        productionConfig.maintenanceIntervalMs,
+      ),
+    ].filter((check): check is ReadinessCheck => check !== undefined),
+  })
+
   const api = await startNodePreviewApi({
     controlPlane: composition.controlPlane,
     fullStackControlPlane: fullStackComposition.controlPlane,
@@ -310,8 +346,7 @@ async function main(): Promise<void> {
       githubAppOAuth.completeCallback(request.url ?? "/"),
     issueSession: (_request, body) =>
       githubAppOAuth.issueSession(body, sessionIssuer),
-    isReady: async () =>
-      (await composition.isReady()) && (await fullStackComposition.isReady()),
+    isReady: () => readiness.isReady(),
   })
 
   const staticWorkerController = new AbortController()
@@ -323,6 +358,7 @@ async function main(): Promise<void> {
       new PreviewWorkerLoop(composition.queue, worker, {
         workerId: `production-${String(process.pid)}-${String(index)}`,
         log: workerObservability.sink,
+        activity: staticActivity[index],
         onError: (error) =>
           console.error("[peephole] worker loop error", error),
       }),
@@ -339,6 +375,7 @@ async function main(): Promise<void> {
     backendSupervisor,
     {
       workerId: `backend-production-${String(process.pid)}`,
+      activity: backendActivity,
       onError: (error) =>
         console.error("[peephole] backend worker loop error", error),
     },
@@ -351,6 +388,7 @@ async function main(): Promise<void> {
     fullStackSupervisor,
     {
       workerId: `fullstack-production-${String(process.pid)}`,
+      activity: fullStackActivity,
       onError: (error) =>
         console.error("[peephole] full-stack worker loop error", error),
     },
@@ -377,6 +415,7 @@ async function main(): Promise<void> {
       )
       .finally(() => {
         maintenanceRunning = undefined
+        maintenanceHeartbeat.tickFinished()
       })
   }
   maintain()
@@ -404,6 +443,7 @@ async function main(): Promise<void> {
   const shutdown = async (signal: string): Promise<void> => {
     if (shuttingDown) return
     shuttingDown = true
+    readiness.setShuttingDown()
     clearInterval(maintenanceTimer)
     console.log(`[peephole] received ${signal}, shutting down...`)
     fullStackWorkerController.abort()
