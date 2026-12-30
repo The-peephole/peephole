@@ -11,6 +11,8 @@ import type { PostgresDatabase } from "./database"
 interface QueueRow extends QueryResultRow {
   payload: QueuedPreviewJob
   attempts: number
+  /** float8 from the database (a number), null when it cannot be derived. */
+  queue_wait_ms: number | null
 }
 
 export class PostgresPreviewQueue
@@ -55,7 +57,11 @@ export class PostgresPreviewQueue
         WITH lease_clock AS (
           SELECT GREATEST($2::timestamptz, clock_timestamp()) AS lease_now
         ), candidate AS (
-          SELECT queue.job_id, lease_clock.lease_now
+          SELECT queue.job_id, lease_clock.lease_now,
+            CASE queue.status
+              WHEN 'queued' THEN queue.available_at
+              ELSE queue.lease_expires_at
+            END AS runnable_since
           FROM peephole_preview_queue AS queue
           CROSS JOIN lease_clock
           WHERE (
@@ -78,15 +84,32 @@ export class PostgresPreviewQueue
             updated_at = candidate.lease_now
         FROM candidate
         WHERE queue.job_id = candidate.job_id
-        RETURNING queue.payload, queue.attempts
+        RETURNING queue.payload, queue.attempts,
+          -- GREATEST ignores NULL (it would answer 0), so test for it first.
+          CASE
+            WHEN candidate.runnable_since IS NULL THEN NULL
+            ELSE GREATEST(
+              0,
+              EXTRACT(
+                EPOCH FROM (candidate.lease_now - candidate.runnable_since)
+              ) * 1000
+            )::double precision
+          END AS queue_wait_ms
       `,
       [workerId, now, leaseMs],
     )
     const row = result.rows[0]
 
-    return row
-      ? { job: structuredClone(row.payload), attempts: row.attempts }
-      : null
+    if (!row) return null
+    const lease: PreviewQueueLease = {
+      job: structuredClone(row.payload),
+      attempts: row.attempts,
+    }
+    const wait = row.queue_wait_ms
+    if (typeof wait === "number" && Number.isFinite(wait) && wait >= 0) {
+      lease.queueWaitMs = wait
+    }
+    return lease
   }
 
   async acknowledge(

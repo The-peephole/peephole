@@ -46,6 +46,18 @@ export interface PreviewQueue {
 export interface PreviewQueueLease {
   job: QueuedPreviewJob
   attempts: number
+  /**
+   * Milliseconds the job was runnable but waiting for a worker, measured by
+   * the queue on its own clock when it granted this lease. Absent when the
+   * queue cannot tell (never a guessed zero).
+   * - first attempt: time since the job was enqueued;
+   * - retry after `release`: time since the retry became available, so the
+   *   intentional retry delay is not counted as queue pressure;
+   * - recovery of an expired lease: time since that lease expired.
+   * Non-negative and finite whenever present. Observability only: it must
+   * never influence leasing, ordering or job outcome.
+   */
+  queueWaitMs?: number
 }
 
 export interface PreviewQueueConsumer {

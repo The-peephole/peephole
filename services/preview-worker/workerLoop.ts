@@ -167,10 +167,12 @@ export class PreviewWorkerLoop {
     schedule()
     try {
       logger.leaseAcquired(lease.attempts, recovered, abandon)
+      const queueWaitMs = validQueueWait(lease.queueWaitMs)
       await this.worker.run(lease.job, {
         signal,
         recovered,
         abandon,
+        ...(queueWaitMs === undefined ? {} : { queueWaitMs }),
       })
       const acknowledged = await this.queue.acknowledge(
         lease.job.jobId,
@@ -207,6 +209,17 @@ export class PreviewWorkerLoop {
       await renewal
     }
   }
+}
+
+/**
+ * The wait is observability only. A queue that reports something other than a
+ * finite non-negative number is treated as "unknown"; it must never fail the
+ * lease or be replaced by a made-up zero.
+ */
+function validQueueWait(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0
+    ? value
+    : undefined
 }
 
 function validateWorkerId(workerId: string): string {

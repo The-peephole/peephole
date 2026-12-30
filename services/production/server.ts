@@ -20,6 +20,7 @@ import { NetworkAllocationRegistry } from "../preview-worker/gvisor/networkAlloc
 import { LoopbackSandboxDiskManager } from "../preview-worker/gvisor/sandboxDisk"
 import { NetworkLeaseManager } from "../preview-worker/gvisor/subnetAllocator"
 import { PreviewWorkerLoop } from "../preview-worker/workerLoop"
+import { composeWorkerObservability } from "./workerObservability"
 import { PostgresProductionArtifactStore } from "../preview-api/postgres/productionArtifactStore"
 import { PostgresPreviewQuota } from "../preview-api/postgres/quota"
 import { GitHubBackendRuntimePlanResolver } from "../backend-runtime-api/githubRuntimePlanResolver"
@@ -229,7 +230,9 @@ async function main(): Promise<void> {
     leaseManager: networkLeaseManager,
     activityRegistry: networkActivityRegistry,
   })
+  const workerObservability = composeWorkerObservability()
   const worker = composeProductionWorker(composition.controlPlane, {
+    log: workerObservability.sink,
     baseRootfsImage: productionConfig.baseRootfsImage,
     bundlesRootDir: productionConfig.bundlesRootDir,
     runscRootDir: productionConfig.runscRootDir,
@@ -318,6 +321,7 @@ async function main(): Promise<void> {
     (_unused, index) =>
       new PreviewWorkerLoop(composition.queue, worker, {
         workerId: `production-${String(process.pid)}-${String(index)}`,
+        log: workerObservability.sink,
         onError: (error) =>
           console.error("[peephole] worker loop error", error),
       }),
@@ -406,6 +410,7 @@ async function main(): Promise<void> {
     await backendWorkerDone.catch(() => undefined)
     staticWorkerController.abort()
     await workerLoopsDone.catch(() => undefined)
+    workerObservability.logSnapshot()
     await maintenanceRunning
     await api.stop()
     await routing.tlsAskServer.close()
