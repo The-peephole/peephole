@@ -67,7 +67,7 @@ Run from a clean checkout of the branch (`npm ci` first):
   durable ownership record and cleanup on the normal path, the failure/cancel/timeout path and startup
   reconciliation. Cleanup failures must be observable, not swallowed, and must fail closed.
 - Retire a bundle atomically (rename to `.peephole-destroying-*`) before removing it; scans and
-  destroys race otherwise (P2C). Known gap: the periodic reaper does not retry a failed removal.
+  destroys race otherwise (P2C). The periodic reaper retries a failed removal every tick (`reapRetiredAllocations`); a startup pass does the rest.
 - Serialize network reaper inspection with normal teardown. Do not weaken the guards to make a test pass.
 - Instrumentation (logs/metrics) must never change job outcome, queue state, lease ownership or release.
 - Lessons from the PR #86 review (missed by CI): a stream you write to directly needs an `'error'` listener

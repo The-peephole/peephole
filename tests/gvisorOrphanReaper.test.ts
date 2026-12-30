@@ -93,6 +93,52 @@ describe("GVisorOrphanReaper", () => {
     ).toHaveLength(2)
   })
 
+  it("retries retired allocations every tick, before reconciling containers", async () => {
+    const order: string[] = []
+    class SweepingDisks extends FakeSandboxDiskManager {
+      async reapRetiredAllocations(): Promise<number> {
+        order.push("sweep")
+        return 1
+      }
+      override async listOwnedAllocations() {
+        order.push("list")
+        return super.listOwnedAllocations()
+      }
+    }
+    const disks = new SweepingDisks(bundlesRootDir)
+    const reaper = new GVisorOrphanReaper({
+      processRunner: new StatefulRunsc(),
+      diskManager: disks,
+    })
+    await expect(reaper.reap()).resolves.toEqual([])
+    expect(order.slice(0, 2)).toEqual(["sweep", "list"])
+  })
+
+  it("does not let a stuck retired allocation block container reconciliation, and still reports it", async () => {
+    class StuckDisks extends FakeSandboxDiskManager {
+      async reapRetiredAllocations(): Promise<number> {
+        throw Object.assign(new Error("EIO: stuck retired bundle"), {
+          code: "EIO",
+        })
+      }
+    }
+    const disks = new StuckDisks(bundlesRootDir)
+    const stale = await disks.createAllocation({ expectedOutsideBytes: 0 })
+    const old = new Date(Date.now() - 60 * 60_000)
+    await utimes(stale.bundleDir, old, old)
+    const runsc = new StatefulRunsc([
+      { id: "stale-c1", bundle: stale.bundleDir },
+    ])
+    const reaper = new GVisorOrphanReaper({
+      maxAgeMs: 30 * 60_000,
+      processRunner: runsc,
+      diskManager: disks,
+    })
+    await expect(reaper.reap()).rejects.toThrow(/stuck retired bundle/)
+    expect(disks.destroyed).toEqual([stale.bundleDir])
+    expect(runsc.containers).toEqual([])
+  })
+
   it.each(["failed", "timed out", "malformed"])(
     "fails closed on a %s runsc list and preserves the allocation",
     async (mode) => {

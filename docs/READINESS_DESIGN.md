@@ -1,41 +1,46 @@
-# Readiness endpoint design (design only; nothing here is implemented)
+# Readiness design (decided 2026-12-31; implementation in a separate Draft PR)
 
-Status: proposal for owner review. Scope: `/readyz` of the production preview API. No exporter, no metrics endpoint.
+Scope: `/readyz` of the production preview API. No metrics endpoint and no exporter.
 
-## Today (read from `main` at `80bbe45`)
-- `GET /healthz` always answers `200 {"ok": true}`: liveness only.
-- `GET /readyz` answers `200 {"ready": true}` or `503 {"ready": false}` from one boolean. In production that boolean is `database.ping()` of the static and the full-stack control planes (`services/production/server.ts`). The backend-runtime queue shares the same database.
-- Startup already refuses to listen until preflight (`services/production/preflight.ts`: runsc, cgroup v2, iptables, loop and mount tools, rootfs, disk layout) and the startup reaper gate (`reapAll`) have passed, so a process that answers at all has passed them once. Nothing re-checks them afterwards.
-- The API listens on loopback; whatever consumes `/readyz` (a reverse proxy, a supervisor, an operator) is outside the repository. Its identity and polling interval are open questions below.
+## What exists and who uses it (read from `main` at `82dec53`)
+- `GET /healthz` always answers `200 {"ok": true}`: liveness only. Unchanged by this design.
+- `GET /readyz` answers `200 {"ready": true}` or `503 {"ready": false}` from one boolean (`isReady`). In production that boolean is a database ping of the static and the full-stack control planes.
+- Startup already refuses to listen until preflight (`services/production/preflight.ts`) and the startup reaper gate have passed; nothing re-checks them afterwards.
+- Consumers found in the repository: `scripts/production-smoke/api.ts` (operator-run; requires HTTP 200 and `body.ready === true` on the **public** endpoint, extra fields would be tolerated) and the operator restart procedure in `docs/CHROME_WEB_STORE.md` ("verify `/healthz` and `/readyz`"). Earlier release records show the public endpoints answering through Caddy.
+- Not found: any health-check, upstream-removal or load-balancer configuration. The Caddyfile is not tracked in this repository. **No behaviour of the live reverse proxy is assumed**; whether it removes an upstream on a `503` is unknown and must be confirmed from the deployed configuration before anyone relies on it.
 
-## What readiness should mean
-"This process can accept a new preview job and run it to completion now." It is deliberately narrower than "everything is fine": degradation that does not stop new jobs belongs in metrics, not here.
+## Decisions (owner, 2026-12-31)
+1. Disk pressure makes the process not ready only when a new job could not be admitted safely. Reading the status of existing jobs and serving finished artifacts are served by other routes and are not touched by readiness inside the process. Because the proxy's reaction is unknown, the recommendation to operators is: do not use `/readyz` to take the API out of rotation for read traffic until the deployed configuration is reviewed.
+2. Worker checks are separate (`static`, `backend`, `fullstack`) and exist only for the loops that production actually constructed.
+3. A worker that is busy with a legitimately long job must never be declared failed because of a heartbeat gap.
 
-## Proposed checks (all cheap, bounded, cached)
-| Check | Source | Not ready when |
+## Public response contract (deliberately minimal)
+`/readyz` is public. It keeps exactly `{"ready": boolean}` with status `200`/`503`; nothing else is added. Per-check names and values (capacity pressure, which worker family is stuck) would tell an outside party when the service is weakest, and the live proxy's treatment of the body is unknown. The reason for a transition is logged instead: one line per state change with the failing check names only (fixed names such as `database`, `disk`, `workers.static`), never exception text, paths, sizes, hosts or ids. A detailed, access-controlled view belongs with the future metrics endpoint.
+
+## Checks
+| Name | Not ready when | Notes |
 | --- | --- | --- |
-| `database` | existing `ping()` (both control planes) | ping fails or exceeds 1 s |
-| `shutdown` | flag set at the start of `shutdown()` | draining: stop receiving new work before the workers are aborted |
-| `workers` | each `PreviewWorkerLoop` / backend / full-stack loop records `lastPollAt` (one field, monotonic clock) | no loop polled within `3 x pollInterval + leaseMs/3` (a stuck or crashed loop) |
-| `disk` | `statfs` of the bundles root and of the artifact storage directory, same reserve the allocator already enforces (`minimumHostReserveBytes`) | free bytes below the reserve (the allocator would refuse the next job anyway) |
-| `maintenance` | timestamp of the last successful maintenance tick | no success for `5 x maintenanceIntervalMs` (reapers failing: resource leak risk) |
+| `database` | a ping fails or does not finish within the check timeout | both control planes |
+| `disk` | the sandbox disk allocator would refuse the next job: free bytes below hard limit + host reserve + bytes already reserved by live bundles | the allocator's own admission rule (`hasAdmissionHeadroom`), not a copy of it; artifact storage is not included (a full artifact disk fails that job with `PUBLISH_FAILED`) |
+| `workers.static` / `workers.backend` / `workers.fullstack` | a loop of that family is unhealthy (below) | only families with at least one constructed loop |
+| `maintenance` | no maintenance tick has finished for `max(5 x interval, 10 min)` | a hung or dead maintenance loop; a tick that finishes with an error still counts as alive and is already logged |
+Shutdown is not a check: `shutdown()` flips the probe to not ready **first**, before aborting any worker, and the cached healthy result is discarded at that moment.
 
-Deliberately not checked: runsc `--version` or a container start (too heavy and already gated by preflight; a broken runsc surfaces as `RUNNER_UNAVAILABLE` job failures and in metrics), queue depth or wait time (load, not readiness), GitHub reachability (jobs fail with their own error code), certificates/DNS of the artifact origin.
+### Worker loop states and the heartbeat rule
+Each loop reports through an optional activity observer (a failing observer can never affect the loop):
+- `idle`: polling the queue. Healthy while the last poll is younger than `3 x pollInterval + 5 s`.
+- `busy`: holding a lease. The heartbeat is the lease renewal, which the loop already performs every `leaseMs / 3`. Healthy while the last renewal (or lease start) is younger than `leaseMs`, i.e. three missed renewals. A job may therefore run for as long as its own timeout allows without any heartbeat of its own; a blocked event loop stops the renewals and is detected after one lease period, which is also when the queue would hand the job to someone else.
+- `draining`: shutdown requested, finishing the current lease. Healthy.
+- `stopped`: the loop returned. Healthy only if it was draining first; an unexpected stop is a failure.
+The backend runtime worker is "busy" for as long as the runtime process lives; the same rule applies.
 
-## Response contract
-- Status code: `200` iff every check is `ok`, else `503`. Body: `{"ready": boolean, "checks": {"database": "ok"|"fail", "shutdown": ..., "workers": ..., "disk": ..., "maintenance": ...}}`.
-- Fixed check names and the three values `ok`, `fail`, `unknown` (a check that timed out). Never exception text, paths, byte counts, hostnames or ids: the safe-diagnostics rule in `AGENTS.md`. Detail goes to the structured log as a single line with the check name and a fixed reason code, rate-limited to state changes.
-- `/healthz` stays as is.
+## Probe mechanics
+- One `ReadinessProbe` evaluates all checks at most every 2 s and shares an in-flight evaluation between concurrent requests.
+- Each check has a 1 s timeout. A timed-out check counts as not ready. **At most one run per check is ever outstanding**: while an earlier run is still pending, later evaluations report that check as not ready without starting another, so repeated requests cannot pile up unfinished work. A check that throws is a failure; nothing throws into the HTTP handler.
+- The log line is written only on a change of the failing set.
 
-## Mechanics
-- A small `ReadinessProbe` registry in `services/production/` (name, async check, timeout) evaluated at most every 2 s; concurrent requests share the in-flight evaluation, so a load balancer cannot amplify work. Each check has its own 1 s timeout; a throwing check is `fail` and never throws into the HTTP handler.
-- No new dependency, no new endpoint, no change to `isReady` consumers: `isReady` becomes the registry result; the `{ready}` field stays for compatibility and `checks` is additive.
-- Loops expose `lastPollAt` through a read-only accessor; instrumentation must not change leasing, as with the P3 log (tested the same way).
+## Tests planned (and implemented in the implementation PR)
+Probe: all ok is ready, any failure or timeout is not ready, a hung check starts exactly one run no matter how many requests, recovery after it settles, shutdown overrides a cached healthy result immediately, a throwing check, hostile error text never appears in a response or log. Worker activity: idle/busy/draining/stopped transitions, a long busy job stays healthy while renewals arrive and fails when they stop, unexpected stop, observer failures do not change loop behaviour for all three loops. Disk: headroom true/false/error from the allocator rule. Contract: `{ready}` only, `/healthz` unchanged, production smoke accepts it. PostgreSQL integration (existing job): the database check against a real pool, including a closed pool.
 
-## Tests planned
-Unit: each check ok/fail/timeout, all-ok is 200, any fail is 503, a throwing check, response contains only the fixed names and values (hostile error text never appears), concurrent requests share one evaluation, cache expiry. Loop heartbeat: advances while polling, stalls when the loop is blocked, unaffected by a failing probe. Integration (existing PostgreSQL job): database check against a real pool, including a closed pool.
-
-## Open questions for the owner
-1. Who consumes `/readyz` (reverse proxy health check, supervisor, human)? It decides the polling rate and whether `shutdown` should flip readiness before the listener closes (recommended).
-2. Is it acceptable that disk pressure makes the process not ready (a proxy would then stop sending traffic, but running jobs continue)? Alternative: report it as `degraded` without failing readiness.
-3. Should the three worker families be one `workers` check or separate (`workers.static`, `workers.backend`, `workers.fullstack`)? One check is proposed to keep the surface small.
+## Not covered
+Runsc or container probes (preflight and job failures cover them), queue depth and wait (metrics), GitHub reachability, certificate and DNS state of the artifact origin, and any statement about how the live proxy uses the endpoint.
