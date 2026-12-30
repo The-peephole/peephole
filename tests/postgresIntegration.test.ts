@@ -4,6 +4,10 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest"
 
 import { readPostgresConfig } from "../services/preview-api/postgres/config"
 import { PgPoolDatabase } from "../services/preview-api/postgres/database"
+import {
+  PostgresPreviewArtifactCache,
+  purgeExpiredPreviewArtifacts,
+} from "../services/preview-api/postgres/artifactCache"
 import { PostgresPreviewJobStore } from "../services/preview-api/postgres/jobStore"
 import { applyPostgresMigrations } from "../services/preview-api/postgres/migrate"
 import { PostgresProductionArtifactStore } from "../services/preview-api/postgres/productionArtifactStore"
@@ -235,6 +239,119 @@ describeWithPostgres("PostgreSQL integration", () => {
     await expect(
       queue.acknowledge(job.id, "integration-wait-b", 3),
     ).resolves.toBe(true)
+  })
+
+  describe("artifact cache purge", () => {
+    const HOUR = 3_600_000
+    const cacheKeys: string[] = []
+    const newKey = (label: string) => {
+      const key = `purge-${label}-${randomUUID()}`
+      cacheKeys.push(key)
+      return key
+    }
+    const insert = (key: string, expiresInMs: number) =>
+      database.query(
+        `INSERT INTO peephole_preview_artifacts (cache_key, artifact_id, expires_at, updated_at)
+         VALUES ($1, $2, now() + ($3::double precision * interval '1 millisecond'), now())`,
+        [key, `artifact-${randomUUID()}`, expiresInMs],
+      )
+    const rowExists = async (key: string) =>
+      (
+        await database.query(
+          "SELECT 1 FROM peephole_preview_artifacts WHERE cache_key = $1",
+          [key],
+        )
+      ).rows.length === 1
+
+    afterAll(async () => {
+      for (const key of cacheKeys) {
+        await database
+          .query(
+            "DELETE FROM peephole_preview_artifacts WHERE cache_key = $1",
+            [key],
+          )
+          .catch(() => undefined)
+      }
+    })
+
+    it("removes only rows expired beyond the grace period, in bounded batches", async () => {
+      const cache = new PostgresPreviewArtifactCache(database)
+      const old = Array.from({ length: 5 }, (_u, i) => newKey(`old${i}`))
+      const recent = newKey("recent")
+      const live = newKey("live")
+      for (const key of old) await insert(key, -3 * HOUR)
+      await insert(recent, -10 * 60_000) // expired, but inside the 1 h grace
+      await insert(live, HOUR)
+
+      // one statement of 2 rows per call is a bound, not a limit on the total
+      const first = await purgeExpiredPreviewArtifacts(cache, {
+        batchSize: 2,
+        maxBatches: 1,
+      })
+      expect(first).toBeLessThanOrEqual(2)
+      await purgeExpiredPreviewArtifacts(cache, {
+        batchSize: 2,
+        maxBatches: 50,
+      })
+
+      for (const key of old) expect(await rowExists(key)).toBe(false)
+      expect(await rowExists(recent)).toBe(true)
+      expect(await rowExists(live)).toBe(true)
+      await expect(cache.get(live, new Date())).resolves.not.toBeNull()
+    })
+
+    it("a lookup after the purge is a miss and the entry can be written again", async () => {
+      const cache = new PostgresPreviewArtifactCache(database)
+      const key = newKey("again")
+      await insert(key, -2 * HOUR)
+      await expect(cache.get(key, new Date())).resolves.toBeNull() // expired already
+      await purgeExpiredPreviewArtifacts(cache)
+      expect(await rowExists(key)).toBe(false)
+      await expect(cache.get(key, new Date())).resolves.toBeNull()
+      const later = new Date(Date.now() + HOUR)
+      await cache.put(key, "artifact-new", later)
+      await expect(cache.get(key, new Date())).resolves.toMatchObject({
+        artifactId: "artifact-new",
+      })
+    })
+
+    it("a concurrent refresh is never lost to a purge", async () => {
+      const cache = new PostgresPreviewArtifactCache(database)
+      for (let round = 0; round < 5; round += 1) {
+        const keys = Array.from({ length: 20 }, (_u, i) =>
+          newKey(`race${round}-${i}`),
+        )
+        for (const key of keys) await insert(key, -3 * HOUR)
+        const refreshed = new Date(Date.now() + HOUR)
+        await Promise.all([
+          purgeExpiredPreviewArtifacts(cache, { batchSize: 3 }),
+          purgeExpiredPreviewArtifacts(cache, { batchSize: 7 }),
+          ...keys.map((key) => cache.put(key, `artifact-${key}`, refreshed)),
+        ])
+        for (const key of keys) {
+          await expect(cache.get(key, new Date())).resolves.toMatchObject({
+            artifactId: `artifact-${key}`,
+          })
+        }
+      }
+    })
+
+    it("concurrent purges together leave no expired row behind", async () => {
+      const cache = new PostgresPreviewArtifactCache(database)
+      const keys = Array.from({ length: 30 }, (_u, i) => newKey(`dup${i}`))
+      for (const key of keys) await insert(key, -4 * HOUR)
+      const counts = await Promise.all([
+        purgeExpiredPreviewArtifacts(cache, { batchSize: 4 }),
+        purgeExpiredPreviewArtifacts(cache, { batchSize: 4 }),
+        purgeExpiredPreviewArtifacts(cache, { batchSize: 4 }),
+      ])
+      const remaining = await database.query(
+        "SELECT count(*)::int AS n FROM peephole_preview_artifacts WHERE cache_key = ANY($1)",
+        [keys],
+      )
+      expect((remaining.rows[0] as { n: number }).n).toBe(0)
+      expect(counts.reduce((a, b) => a + b, 0)).toBeGreaterThanOrEqual(30)
+    })
   })
 
   it("rolls back job persistence when queue insertion cannot commit", async () => {
