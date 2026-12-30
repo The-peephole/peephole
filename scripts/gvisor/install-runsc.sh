@@ -9,7 +9,8 @@ set -euo pipefail
 # paths under .../latest/<arch>/ return 404 and the old script also dropped
 # the helper directory.
 #
-# Layout:   <prefix>/lib/gvisor/<release>/{runsc,containerd-shim-runsc-v1,gvisor-bin/}
+# Layout:   <prefix>/lib/gvisor/<release>/{runsc,containerd-shim-runsc-v1,gvisor-bin/,
+#                                           .manifest.sha256,.release}
 #           <prefix>/bin/runsc and <prefix>/bin/containerd-shim-runsc-v1 are
 #           symlinks into the active release directory.
 #
@@ -17,14 +18,19 @@ set -euo pipefail
 #                              [--sha512 <hex>] [--trust-remote-checksum]
 #                              [--force]
 # Environment (mainly for tests): GVISOR_BASE_URL, GVISOR_TARBALL (use a local
-# archive instead of downloading; --sha512 is then required).
+# archive instead of downloading; --sha512 is then required),
+# INSTALL_RUNSC_TEST_FAIL=after-first-link (test seam: fail while switching links).
 #
 # Safety: the archive is verified against a pinned or caller-supplied SHA-512
 # before it is opened, listed and checked member by member (regular files and
 # directories only; no absolute paths, no "..") and extracted into a private
-# staging directory; nothing is installed unless every required file is
-# present. An existing, different runsc or a different active release is never
-# replaced without --force. Re-running the same release is a no-op.
+# staging directory. The extracted runsc must report the requested release.
+# Nothing is installed unless every required file is present. An existing,
+# different runsc/shim or a different active release is never replaced without
+# --force. An installed release is only treated as "already installed" when its
+# files still match the manifest written at install time, its links point to
+# it, everything is executable and runsc reports the right version. If
+# switching the two links fails half-way, the previous links are restored.
 
 DEFAULT_RELEASE="20261228.0"
 # SHA-512 of gvisor.tar.bz2 for DEFAULT_RELEASE on x86_64 (verified against the
@@ -38,6 +44,7 @@ TRUST_REMOTE=0
 FORCE=0
 BASE_URL="${GVISOR_BASE_URL:-https://storage.googleapis.com/gvisor/releases/release}"
 LOCAL_TARBALL="${GVISOR_TARBALL:-}"
+NAMES=(runsc containerd-shim-runsc-v1)
 
 die() { echo "install-runsc: $*" >&2; exit 1; }
 
@@ -48,7 +55,7 @@ while [[ $# -gt 0 ]]; do
     --sha512) EXPECTED_SHA512="${2:?--sha512 needs a value}"; shift 2 ;;
     --trust-remote-checksum) TRUST_REMOTE=1; shift ;;
     --force) FORCE=1; shift ;;
-    -h|--help) sed -n '3,28p' "$0"; exit 0 ;;
+    -h|--help) sed -n '3,34p' "$0"; exit 0 ;;
     *) die "unknown argument: $1" ;;
   esac
 done
@@ -64,23 +71,80 @@ BIN_DIR="$PREFIX/bin"
 TARGET="$LIB_DIR/$RELEASE"
 mkdir -p "$LIB_DIR" "$BIN_DIR" 2>/dev/null || die "cannot create $LIB_DIR or $BIN_DIR (run as root for /usr/local)"
 
+# Does $1 contain a complete, unmodified, executable installation of $RELEASE?
+verify_release_dir() {
+  local dir="$1" name line
+  for name in "${NAMES[@]}"; do [[ -f "$dir/$name" && -x "$dir/$name" ]] || return 1; done
+  [[ -d "$dir/gvisor-bin" ]] || return 1
+  [[ -n "$(find "$dir/gvisor-bin" -type f -print -quit)" ]] || return 1
+  [[ -z "$(find "$dir/gvisor-bin" -type f ! -perm -u+x -print -quit)" ]] || return 1
+  [[ -f "$dir/.manifest.sha256" && -f "$dir/.release" ]] || return 1
+  grep -qx "release=$RELEASE" "$dir/.release" || return 1
+  (cd "$dir" && sha256sum --check --quiet --strict .manifest.sha256) >/dev/null 2>&1 || return 1
+  # no file that the manifest does not know about
+  diff -q <(cd "$dir" && find . -type f ! -name '.manifest.sha256' | LC_ALL=C sort) \
+          <(sed 's/^[0-9a-f]*  //' "$dir/.manifest.sha256" | LC_ALL=C sort) >/dev/null || return 1
+  line="$("$dir/runsc" --version 2>&1 | head -n 1)" || return 1
+  [[ "$line" == *"release-$RELEASE"* ]] || return 1
+}
+
+link_state() { # prints "ok", "absent", or "other" for $BIN_DIR/$1 against this release
+  local link="$BIN_DIR/$1"
+  if [[ -L "$link" && "$(readlink "$link")" == "$TARGET/$1" ]]; then echo ok
+  elif [[ -e "$link" || -L "$link" ]]; then echo other
+  else echo absent; fi
+}
+
 # --- protect an existing installation ------------------------------------
-for name in runsc containerd-shim-runsc-v1; do
-  link="$BIN_DIR/$name"
-  if [[ -e "$link" || -L "$link" ]]; then
-    if [[ -L "$link" && "$(readlink "$link")" == "$TARGET/$name" ]]; then
-      continue # already this release
-    fi
-    if [[ $FORCE -ne 1 ]]; then
-      current="$(readlink "$link" 2>/dev/null || echo 'a regular file')"
-      die "$link already exists (points to: $current); refusing to replace it without --force"
-    fi
+for name in "${NAMES[@]}"; do
+  if [[ "$(link_state "$name")" == "other" && $FORCE -ne 1 ]]; then
+    current="$(readlink "$BIN_DIR/$name" 2>/dev/null || echo 'a regular file')"
+    die "$BIN_DIR/$name already exists (points to: $current); refusing to replace it without --force"
   fi
 done
-if [[ -L "$BIN_DIR/runsc" && "$(readlink "$BIN_DIR/runsc")" == "$TARGET/runsc" && -x "$TARGET/runsc" \
-      && -d "$TARGET/gvisor-bin" && -L "$BIN_DIR/containerd-shim-runsc-v1" ]]; then
-  echo "gVisor $RELEASE is already installed ($TARGET); nothing to do"
-  exit 0
+
+# Switch both links to $TARGET; if the second switch fails, restore the first.
+activate() {
+  local name stamp prev_runsc prev_kind=""
+  stamp="$(date +%s)"
+  for name in "${NAMES[@]}"; do ln -sfn "$TARGET/$name" "$BIN_DIR/.$name.new"; done
+  if [[ -L "$BIN_DIR/runsc" ]]; then prev_runsc="$(readlink "$BIN_DIR/runsc")"; prev_kind=link
+  elif [[ -e "$BIN_DIR/runsc" ]]; then prev_kind=file; fi
+  for name in "${NAMES[@]}"; do
+    if [[ -e "$BIN_DIR/$name" && ! -L "$BIN_DIR/$name" ]]; then
+      ln -- "$BIN_DIR/$name" "$BIN_DIR/$name.replaced.$stamp" 2>/dev/null \
+        || cp -p -- "$BIN_DIR/$name" "$BIN_DIR/$name.replaced.$stamp"
+    fi
+  done
+  if ! mv -fT "$BIN_DIR/.runsc.new" "$BIN_DIR/runsc"; then
+    rm -f -- "$BIN_DIR/.runsc.new" "$BIN_DIR/.containerd-shim-runsc-v1.new"
+    return 1
+  fi
+  if [[ "${INSTALL_RUNSC_TEST_FAIL:-}" == "after-first-link" ]] \
+     || ! mv -fT "$BIN_DIR/.containerd-shim-runsc-v1.new" "$BIN_DIR/containerd-shim-runsc-v1"; then
+    echo "install-runsc: switching the links failed; restoring the previous runsc link" >&2
+    case "$prev_kind" in
+      link) ln -sfn "$prev_runsc" "$BIN_DIR/.runsc.restore"; mv -fT "$BIN_DIR/.runsc.restore" "$BIN_DIR/runsc" ;;
+      file) mv -f -- "$BIN_DIR/runsc.replaced.$stamp" "$BIN_DIR/runsc" ;;
+      *) rm -f -- "$BIN_DIR/runsc" ;;
+    esac
+    rm -f -- "$BIN_DIR/.runsc.new" "$BIN_DIR/.containerd-shim-runsc-v1.new"
+    return 1
+  fi
+}
+
+# --- the release directory already exists --------------------------------
+if [[ -e "$TARGET" ]]; then
+  if verify_release_dir "$TARGET"; then
+    if [[ "$(link_state runsc)" == "ok" && "$(link_state containerd-shim-runsc-v1)" == "ok" ]]; then
+      echo "gVisor $RELEASE is already installed and verified ($TARGET); nothing to do"
+      exit 0
+    fi
+    activate || die "could not activate $RELEASE"
+    echo "Activated the verified installation $TARGET"
+    exit 0
+  fi
+  [[ $FORCE -eq 1 ]] || die "$TARGET exists but is damaged or incomplete (a file changed, is missing or extra, or runsc does not report release-$RELEASE); use --force to reinstall it"
 fi
 
 # --- obtain and verify the archive ----------------------------------------
@@ -127,28 +191,29 @@ EXTRACT="$STAGE/extract"
 mkdir "$EXTRACT"
 tar -xjf "$ARCHIVE" -C "$EXTRACT" --no-same-owner
 
-for required in runsc containerd-shim-runsc-v1; do
+for required in "${NAMES[@]}"; do
   [[ -f "$EXTRACT/$required" ]] || die "the archive has no $required"
 done
 [[ -d "$EXTRACT/gvisor-bin" ]] || die "the archive has no gvisor-bin/ helper directory"
 chmod a+rx "$EXTRACT/runsc" "$EXTRACT/containerd-shim-runsc-v1"
 find "$EXTRACT/gvisor-bin" -type f -exec chmod a+rx {} +
 VERSION_LINE="$("$EXTRACT/runsc" --version 2>&1 | head -n 1)" || die "the extracted runsc does not run"
+[[ "$VERSION_LINE" == *"release-$RELEASE"* ]] || die "the archive contains '$VERSION_LINE', not release-$RELEASE; nothing was installed"
 
-# --- install: versioned directory, then symlinks ---------------------------
+# manifest of exactly what was extracted, checked again on every later run
+printf 'release=%s\narchive_sha512=%s\n' "$RELEASE" "${ACTUAL_SHA512,,}" > "$EXTRACT/.release"
+(cd "$EXTRACT" && find . -type f | LC_ALL=C sort | xargs -d '\n' sha256sum) > "$STAGE/manifest.sha256"
+mv -- "$STAGE/manifest.sha256" "$EXTRACT/.manifest.sha256"
+
+# --- install: versioned directory, then both links ---------------------------
 if [[ -e "$TARGET" ]]; then
-  [[ $FORCE -eq 1 ]] || die "$TARGET already exists but is not the active installation; use --force to replace it"
   mv -- "$TARGET" "$LIB_DIR/.replaced-$RELEASE.$(date +%s)"
 fi
 mv -- "$EXTRACT" "$TARGET"
-for name in runsc containerd-shim-runsc-v1; do
-  link="$BIN_DIR/$name"
-  if [[ -e "$link" && ! -L "$link" ]]; then
-    mv -- "$link" "$link.replaced.$(date +%s)"
-  fi
-  ln -sfn "$TARGET/$name" "$BIN_DIR/.$name.new"
-  mv -fT "$BIN_DIR/.$name.new" "$link"
-done
+if ! activate; then
+  rm -rf -- "$TARGET" # created by this run and never made active
+  die "installation of $RELEASE failed; the previous installation is unchanged"
+fi
 
 echo "Installed gVisor $RELEASE into $TARGET"
 echo "$VERSION_LINE"

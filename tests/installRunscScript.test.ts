@@ -1,6 +1,7 @@
 import { spawnSync } from "node:child_process"
 import { createHash } from "node:crypto"
 import {
+  chmod,
   lstat,
   mkdir,
   mkdtemp,
@@ -18,7 +19,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest"
 const SCRIPT = path.resolve("scripts/gvisor/install-runsc.sh")
 const toolsAvailable =
   process.platform !== "win32" &&
-  ["bash", "tar", "bzip2", "sha512sum"].every(
+  ["bash", "tar", "bzip2", "sha512sum", "sha256sum", "find", "diff"].every(
     (tool) => spawnSync("which", [tool]).status === 0,
   )
 
@@ -27,10 +28,7 @@ function run(args: string[], env: Record<string, string> = {}) {
     encoding: "utf8",
     env: { ...process.env, ...env },
   })
-  return {
-    status: result.status,
-    out: `${result.stdout}${result.stderr}`,
-  }
+  return { status: result.status, out: `${result.stdout}${result.stderr}` }
 }
 
 async function sha512(file: string): Promise<string> {
@@ -39,15 +37,24 @@ async function sha512(file: string): Promise<string> {
     .digest("hex")
 }
 
+const exists = (p: string) =>
+  lstat(p).then(
+    () => true,
+    () => false,
+  )
+
 describe.skipIf(!toolsAvailable)(
   "install-runsc.sh (local fixtures, no network)",
   () => {
+    const V1 = "20260101.0"
+    const V2 = "20260202.0"
     let work: string
-    let good: string
-    let goodSha: string
+    let v1: { file: string; sha: string }
+    let v2: { file: string; sha: string }
     let missingHelpers: string
     let traversal: string
     let withSymlink: string
+    let wrongVersion: string
 
     const tar = (name: string, dir: string, extra: string[] = []) => {
       const out = path.join(work, name)
@@ -58,62 +65,47 @@ describe.skipIf(!toolsAvailable)(
     const fakeRunsc = (version: string) =>
       `#!/bin/sh\necho "runsc version release-${version}"\necho "spec: 1.2.1"\n`
 
+    const makeTree = async (name: string, version: string, helpers = true) => {
+      const dir = path.join(work, name)
+      await mkdir(path.join(dir, "gvisor-bin"), { recursive: true })
+      await writeFile(path.join(dir, "runsc"), fakeRunsc(version), {
+        mode: 0o755,
+      })
+      await writeFile(
+        path.join(dir, "containerd-shim-runsc-v1"),
+        "#!/bin/sh\n",
+        { mode: 0o755 },
+      )
+      if (helpers) {
+        for (const helper of ["gvisor_sentry", "runsc-netgofer"]) {
+          await writeFile(path.join(dir, "gvisor-bin", helper), "#!/bin/sh\n", {
+            mode: 0o755,
+          })
+        }
+      } else {
+        await rm(path.join(dir, "gvisor-bin"), { recursive: true })
+      }
+      return dir
+    }
+
     beforeAll(async () => {
       work = await mkdtemp(path.join(os.tmpdir(), "peephole-runsc-"))
-
-      const makeTree = async (
-        name: string,
-        helpers: boolean,
-        version = "20260101.0",
-      ) => {
-        const dir = path.join(work, name)
-        await mkdir(path.join(dir, "gvisor-bin"), { recursive: true })
-        await writeFile(path.join(dir, "runsc"), fakeRunsc(version), {
-          mode: 0o755,
-        })
-        await writeFile(
-          path.join(dir, "containerd-shim-runsc-v1"),
-          "#!/bin/sh\n",
-          {
-            mode: 0o755,
-          },
-        )
-        if (helpers) {
-          await writeFile(
-            path.join(dir, "gvisor-bin", "gvisor_sentry"),
-            "#!/bin/sh\n",
-            {
-              mode: 0o755,
-            },
-          )
-          await writeFile(
-            path.join(dir, "gvisor-bin", "runsc-netgofer"),
-            "#!/bin/sh\n",
-            {
-              mode: 0o755,
-            },
-          )
-        } else {
-          await rm(path.join(dir, "gvisor-bin"), { recursive: true })
-        }
-        return dir
-      }
-
-      good = tar("good.tar.bz2", await makeTree("good", true))
-      goodSha = await sha512(good)
+      const f1 = tar("v1.tar.bz2", await makeTree("v1", V1))
+      v1 = { file: f1, sha: await sha512(f1) }
+      const f2 = tar("v2.tar.bz2", await makeTree("v2", V2))
+      v2 = { file: f2, sha: await sha512(f2) }
       missingHelpers = tar(
         "nohelpers.tar.bz2",
-        await makeTree("nohelpers", false),
+        await makeTree("nohelpers", V1, false),
       )
-
-      const bad = await makeTree("traversal", true)
-      traversal = tar("traversal.tar.bz2", bad, [
+      traversal = tar("traversal.tar.bz2", await makeTree("traversal", V1), [
         "--transform",
         "s,^\\./runsc$,../escaped,",
       ])
-      const linked = await makeTree("linked", true)
+      const linked = await makeTree("linked", V1)
       await symlink("/etc/passwd", path.join(linked, "gvisor-bin", "evil"))
       withSymlink = tar("symlink.tar.bz2", linked)
+      wrongVersion = tar("wrong.tar.bz2", await makeTree("wrong", "19990101.0"))
     })
 
     afterAll(async () => {
@@ -123,30 +115,38 @@ describe.skipIf(!toolsAvailable)(
     const freshPrefix = () => mkdtemp(path.join(work, "prefix-"))
     const install = (
       prefix: string,
-      tarball: string,
-      sha: string,
+      archive: { file: string; sha: string },
+      release = V1,
       extra: string[] = [],
+      env: Record<string, string> = {},
     ) =>
       run(
         [
           "--release",
-          "20260101.0",
+          release,
           "--prefix",
           prefix,
           "--sha512",
-          sha,
+          archive.sha,
           ...extra,
         ],
-        {
-          GVISOR_TARBALL: tarball,
-        },
+        { GVISOR_TARBALL: archive.file, ...env },
       )
+    const dirOf = (prefix: string, release = V1) =>
+      path.join(prefix, "lib/gvisor", release)
+    const stages = async (prefix: string) =>
+      (await readdir(path.join(prefix, "lib/gvisor"))).filter((n) =>
+        n.startsWith(".stage"),
+      )
+    const runVersion = (prefix: string) =>
+      spawnSync(path.join(prefix, "bin/runsc"), ["--version"], {
+        encoding: "utf8",
+      }).stdout
 
     it("installs the binaries and keeps the helper directory next to runsc", async () => {
       const prefix = await freshPrefix()
-      const result = install(prefix, good, goodSha)
-      expect(result.status).toBe(0)
-      const dir = path.join(prefix, "lib/gvisor/20260101.0")
+      expect(install(prefix, v1).status).toBe(0)
+      const dir = dirOf(prefix)
       expect((await readdir(path.join(dir, "gvisor-bin"))).sort()).toEqual([
         "gvisor_sentry",
         "runsc-netgofer",
@@ -154,40 +154,126 @@ describe.skipIf(!toolsAvailable)(
       expect(await readlink(path.join(prefix, "bin/runsc"))).toBe(
         path.join(dir, "runsc"),
       )
-      const version = spawnSync(path.join(prefix, "bin/runsc"), ["--version"], {
-        encoding: "utf8",
-      })
-      expect(version.stdout).toContain("release-20260101.0")
       expect(
-        (await readdir(path.join(prefix, "lib/gvisor"))).filter((n) =>
-          n.startsWith(".stage"),
-        ),
-      ).toEqual([])
+        await readlink(path.join(prefix, "bin/containerd-shim-runsc-v1")),
+      ).toBe(path.join(dir, "containerd-shim-runsc-v1"))
+      expect(runVersion(prefix)).toContain(`release-${V1}`)
+      expect(await stages(prefix)).toEqual([])
     })
 
-    it("is a no-op when the same release is already installed", async () => {
+    it("is a no-op only when the installation is intact", async () => {
       const prefix = await freshPrefix()
-      expect(install(prefix, good, goodSha).status).toBe(0)
-      const again = install(prefix, good, goodSha)
+      expect(install(prefix, v1).status).toBe(0)
+      const again = install(prefix, v1)
       expect(again.status).toBe(0)
-      expect(again.out).toContain("already installed")
+      expect(again.out).toContain("already installed and verified")
+    })
+
+    it("does not skip a damaged installation: changed, missing, extra or non-executable files", async () => {
+      const damages: Array<[string, (dir: string) => Promise<void>]> = [
+        [
+          "changed helper",
+          (dir) =>
+            writeFile(
+              path.join(dir, "gvisor-bin/gvisor_sentry"),
+              "#!/bin/sh\necho tampered\n",
+            ),
+        ],
+        [
+          "missing helper",
+          (dir) => rm(path.join(dir, "gvisor-bin/runsc-netgofer")),
+        ],
+        [
+          "extra file",
+          (dir) => writeFile(path.join(dir, "gvisor-bin/extra"), "x"),
+        ],
+        [
+          "runsc not executable",
+          (dir) => chmod(path.join(dir, "runsc"), 0o644),
+        ],
+        ["manifest removed", (dir) => rm(path.join(dir, ".manifest.sha256"))],
+        [
+          "runsc reports another version",
+          (dir) =>
+            writeFile(path.join(dir, "runsc"), fakeRunsc("19990101.0"), {
+              mode: 0o755,
+            }),
+        ],
+      ]
+      for (const [label, damage] of damages) {
+        const prefix = await freshPrefix()
+        expect(install(prefix, v1).status).toBe(0)
+        await damage(dirOf(prefix))
+        const refused = install(prefix, v1)
+        expect(refused.status, label).not.toBe(0)
+        expect(refused.out, label).toContain("damaged or incomplete")
+        expect(refused.out, label).not.toContain("nothing to do")
+        // --force repairs it, and then it is a verified no-op again
+        const repaired = install(prefix, v1, V1, ["--force"])
+        expect(repaired.status, label).toBe(0)
+        expect(install(prefix, v1).out, label).toContain(
+          "already installed and verified",
+        )
+        expect(runVersion(prefix), label).toContain(`release-${V1}`)
+      }
+    })
+
+    it("does not treat a wrong link target as installed", async () => {
+      const prefix = await freshPrefix()
+      expect(install(prefix, v1).status).toBe(0)
+      const shim = path.join(prefix, "bin/containerd-shim-runsc-v1")
+      await rm(shim)
+      await symlink("/usr/bin/true", shim)
+      const refused = install(prefix, v1)
+      expect(refused.status).not.toBe(0)
+      expect(refused.out).toContain("--force")
+      expect(await readlink(shim)).toBe("/usr/bin/true")
+      expect(install(prefix, v1, V1, ["--force"]).status).toBe(0)
+      expect(await readlink(shim)).toBe(
+        path.join(dirOf(prefix), "containerd-shim-runsc-v1"),
+      )
+    })
+
+    it("re-activates an intact release directory without needing the archive", async () => {
+      const prefix = await freshPrefix()
+      expect(install(prefix, v1).status).toBe(0)
+      await rm(path.join(prefix, "bin/runsc"))
+      await rm(path.join(prefix, "bin/containerd-shim-runsc-v1"))
+      const result = run(["--release", V1, "--prefix", prefix], {
+        GVISOR_BASE_URL: "https://invalid.example.test/never-used",
+      })
+      expect(result.status).toBe(0)
+      expect(result.out).toContain("Activated the verified installation")
+      expect(runVersion(prefix)).toContain(`release-${V1}`)
+    })
+
+    it("refuses an archive whose runsc is not the requested release", async () => {
+      const prefix = await freshPrefix()
+      const result = install(prefix, {
+        file: wrongVersion,
+        sha: await sha512(wrongVersion),
+      })
+      expect(result.status).not.toBe(0)
+      expect(result.out).toContain(`not release-${V1}`)
+      expect(await exists(dirOf(prefix))).toBe(false)
+      expect(await exists(path.join(prefix, "bin/runsc"))).toBe(false)
+      expect(await stages(prefix)).toEqual([])
     })
 
     it("refuses a checksum mismatch and installs nothing", async () => {
       const prefix = await freshPrefix()
-      const result = install(prefix, good, "0".repeat(128))
+      const result = install(prefix, { file: v1.file, sha: "0".repeat(128) })
       expect(result.status).not.toBe(0)
       expect(result.out).toContain("SHA-512 mismatch")
-      await expect(lstat(path.join(prefix, "bin/runsc"))).rejects.toThrow()
-      await expect(
-        lstat(path.join(prefix, "lib/gvisor/20260101.0")),
-      ).rejects.toThrow()
+      expect(await exists(path.join(prefix, "bin/runsc"))).toBe(false)
+      expect(await exists(dirOf(prefix))).toBe(false)
+      expect(await stages(prefix)).toEqual([])
     })
 
     it("requires a checksum for a local archive", async () => {
       const prefix = await freshPrefix()
-      const result = run(["--release", "20260101.0", "--prefix", prefix], {
-        GVISOR_TARBALL: good,
+      const result = run(["--release", V1, "--prefix", prefix], {
+        GVISOR_TARBALL: v1.file,
       })
       expect(result.status).not.toBe(0)
       expect(result.out).toContain("requires --sha512")
@@ -195,85 +281,114 @@ describe.skipIf(!toolsAvailable)(
 
     it("refuses an archive with a path outside the target", async () => {
       const prefix = await freshPrefix()
-      const result = install(prefix, traversal, await sha512(traversal))
+      const result = install(prefix, {
+        file: traversal,
+        sha: await sha512(traversal),
+      })
       expect(result.status).not.toBe(0)
       expect(result.out).toContain("unsafe archive member name")
-      await expect(lstat(path.join(work, "escaped"))).rejects.toThrow()
-      await expect(lstat(path.join(prefix, "bin/runsc"))).rejects.toThrow()
+      expect(await exists(path.join(work, "escaped"))).toBe(false)
+      expect(await exists(path.join(prefix, "bin/runsc"))).toBe(false)
     })
 
     it("refuses an archive that contains a symbolic link", async () => {
       const prefix = await freshPrefix()
-      const result = install(prefix, withSymlink, await sha512(withSymlink))
+      const result = install(prefix, {
+        file: withSymlink,
+        sha: await sha512(withSymlink),
+      })
       expect(result.status).not.toBe(0)
       expect(result.out).toContain("unsafe archive member type")
-      await expect(lstat(path.join(prefix, "bin/runsc"))).rejects.toThrow()
+      expect(await exists(path.join(prefix, "bin/runsc"))).toBe(false)
     })
 
     it("refuses an archive without the helper directory", async () => {
       const prefix = await freshPrefix()
-      const result = install(
-        prefix,
-        missingHelpers,
-        await sha512(missingHelpers),
-      )
+      const result = install(prefix, {
+        file: missingHelpers,
+        sha: await sha512(missingHelpers),
+      })
       expect(result.status).not.toBe(0)
       expect(result.out).toContain("no gvisor-bin/ helper directory")
-      await expect(
-        lstat(path.join(prefix, "lib/gvisor/20260101.0")),
-      ).rejects.toThrow()
+      expect(await exists(dirOf(prefix))).toBe(false)
     })
 
-    it("does not replace an existing runsc without --force, and keeps it with --force", async () => {
+    it("does not replace an existing runsc without --force, and keeps a copy with --force", async () => {
       const prefix = await freshPrefix()
       await mkdir(path.join(prefix, "bin"), { recursive: true })
       const existing = path.join(prefix, "bin/runsc")
       await writeFile(existing, "#!/bin/sh\necho old\n", { mode: 0o755 })
 
-      const refused = install(prefix, good, goodSha)
+      const refused = install(prefix, v1)
       expect(refused.status).not.toBe(0)
       expect(refused.out).toContain("--force")
       expect(await readFile(existing, "utf8")).toContain("echo old")
-      await expect(
-        lstat(path.join(prefix, "lib/gvisor/20260101.0")),
-      ).rejects.toThrow()
+      expect(await exists(dirOf(prefix))).toBe(false)
 
-      expect(install(prefix, good, goodSha, ["--force"]).status).toBe(0)
+      expect(install(prefix, v1, V1, ["--force"]).status).toBe(0)
       expect((await lstat(existing)).isSymbolicLink()).toBe(true)
       const kept = (await readdir(path.join(prefix, "bin"))).filter((n) =>
         n.startsWith("runsc.replaced."),
       )
       expect(kept).toHaveLength(1)
+      expect(
+        await readFile(path.join(prefix, "bin", kept[0] as string), "utf8"),
+      ).toContain("echo old")
     })
 
     it("does not switch the active release without --force", async () => {
       const prefix = await freshPrefix()
-      expect(install(prefix, good, goodSha).status).toBe(0)
-      const other = run(
-        ["--release", "20260202.0", "--prefix", prefix, "--sha512", goodSha],
-        { GVISOR_TARBALL: good },
-      )
+      expect(install(prefix, v1).status).toBe(0)
+      const other = install(prefix, v2, V2)
       expect(other.status).not.toBe(0)
       expect(other.out).toContain("--force")
-      expect(await readlink(path.join(prefix, "bin/runsc"))).toContain(
-        "20260101.0",
+      expect(await readlink(path.join(prefix, "bin/runsc"))).toContain(V1)
+      expect(await exists(dirOf(prefix, V2))).toBe(false)
+      expect(install(prefix, v2, V2, ["--force"]).status).toBe(0)
+      expect(await readlink(path.join(prefix, "bin/runsc"))).toContain(V2)
+      expect(runVersion(prefix)).toContain(`release-${V2}`)
+      expect(await exists(dirOf(prefix, V1))).toBe(true) // the old release stays on disk
+    })
+
+    it("restores the previous links and removes the new directory if switching fails half-way", async () => {
+      const prefix = await freshPrefix()
+      expect(install(prefix, v1).status).toBe(0)
+      const failed = install(prefix, v2, V2, ["--force"], {
+        INSTALL_RUNSC_TEST_FAIL: "after-first-link",
+      })
+      expect(failed.status).not.toBe(0)
+      expect(failed.out).toContain("previous installation is unchanged")
+      expect(await readlink(path.join(prefix, "bin/runsc"))).toBe(
+        path.join(dirOf(prefix), "runsc"),
       )
-      const forced = run(
-        [
-          "--release",
-          "20260202.0",
-          "--prefix",
-          prefix,
-          "--sha512",
-          goodSha,
-          "--force",
-        ],
-        { GVISOR_TARBALL: good },
+      expect(
+        await readlink(path.join(prefix, "bin/containerd-shim-runsc-v1")),
+      ).toBe(path.join(dirOf(prefix), "containerd-shim-runsc-v1"))
+      expect(runVersion(prefix)).toContain(`release-${V1}`)
+      expect(await exists(dirOf(prefix, V2))).toBe(false)
+      expect(await stages(prefix)).toEqual([])
+      const leftovers = (await readdir(path.join(prefix, "bin"))).filter((n) =>
+        n.startsWith("."),
       )
-      expect(forced.status).toBe(0)
-      expect(await readlink(path.join(prefix, "bin/runsc"))).toContain(
-        "20260202.0",
+      expect(leftovers).toEqual([])
+      // and the previous release still verifies as installed
+      expect(install(prefix, v1).out).toContain(
+        "already installed and verified",
       )
+    })
+
+    it("restores a pre-existing regular runsc if the first install fails half-way", async () => {
+      const prefix = await freshPrefix()
+      await mkdir(path.join(prefix, "bin"), { recursive: true })
+      const existing = path.join(prefix, "bin/runsc")
+      await writeFile(existing, "#!/bin/sh\necho old\n", { mode: 0o755 })
+      const failed = install(prefix, v1, V1, ["--force"], {
+        INSTALL_RUNSC_TEST_FAIL: "after-first-link",
+      })
+      expect(failed.status).not.toBe(0)
+      expect((await lstat(existing)).isSymbolicLink()).toBe(false)
+      expect(await readFile(existing, "utf8")).toContain("echo old")
+      expect(await exists(dirOf(prefix))).toBe(false)
     })
 
     it("rejects malformed arguments before touching the disk", async () => {
@@ -288,7 +403,7 @@ describe.skipIf(!toolsAvailable)(
         const result = run([
           ...args,
           "--prefix",
-          args[0] === "--prefix" ? args[1]! : prefix,
+          args[0] === "--prefix" ? (args[1] as string) : prefix,
         ])
         expect(result.status).not.toBe(0)
       }
