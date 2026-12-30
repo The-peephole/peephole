@@ -33,8 +33,8 @@ Last verified: 2026-12-30 against `main` = `94dc11b` (v0.3.1 line). Rules: `AGEN
 - Windows 11 host; WSL2 Ubuntu-24.04 (10 GB). In WSL: no `node`, and `runsc` not found in `/usr/local/bin`
   or `PATH`. The WSL repo copy is at an older commit. Real gVisor and Postgres suites cannot run until
   Node and runsc are restored; that is a system change and needs the owner's approval.
-- `scripts/gvisor/install-runsc.sh` is stale: it fetches release paths that return 404 and installs
-  only `runsc` and the shim, not the helper directory runsc expects (F-1). Fix before relying on it.
+- `scripts/gvisor/install-runsc.sh` was stale (404 paths, no helper directory, unpinned); the fix is in a Draft PR
+  (pinned release, SHA-512 check, safe extraction, versioned install, no overwrite without `--force`).
 - Windows CI parity: `npm ci`, format, lint, typecheck, `npm test`, `npm run build` all pass on a clean clone.
 
 ## Known follow-ups not fixed (from earlier evidence)
