@@ -198,7 +198,13 @@ describeWithPostgres("PostgreSQL integration", () => {
     // job is the oldest runnable row and the measurement is deterministic.
     await age("created_at", "1 hour")
     await age("available_at", "1 hour")
-    const fresh = await queue.lease("integration-wait-a", new Date(), 5_000)
+    // The worker clock is two hours ahead of the database: the wait must still
+    // be measured on the database clock (about one hour), not inflated.
+    const fresh = await queue.lease(
+      "integration-wait-a",
+      new Date(Date.now() + 2 * HOUR),
+      5_000,
+    )
     expect(fresh?.job.jobId).toBe(job.id)
     expect(fresh?.attempts).toBe(1)
     expect(fresh?.queueWaitMs).toBeGreaterThanOrEqual(HOUR)

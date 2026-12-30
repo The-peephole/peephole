@@ -85,13 +85,15 @@ export class PostgresPreviewQueue
         FROM candidate
         WHERE queue.job_id = candidate.job_id
         RETURNING queue.payload, queue.attempts,
+          -- Measured on the database clock only: lease_now may be the worker's
+          -- (possibly skewed) clock, which must not inflate the metric.
           -- GREATEST ignores NULL (it would answer 0), so test for it first.
           CASE
             WHEN candidate.runnable_since IS NULL THEN NULL
             ELSE GREATEST(
               0,
               EXTRACT(
-                EPOCH FROM (candidate.lease_now - candidate.runnable_since)
+                EPOCH FROM (clock_timestamp() - candidate.runnable_since)
               ) * 1000
             )::double precision
           END AS queue_wait_ms

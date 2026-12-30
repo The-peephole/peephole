@@ -6,7 +6,10 @@ import type {
   PreviewQueueConsumer,
   PreviewQueueLease,
 } from "../services/preview-api/ports"
-import { composeWorkerObservability } from "../services/production/workerObservability"
+import {
+  composeWorkerObservability,
+  createDropOnBackpressureWriter,
+} from "../services/production/workerObservability"
 import type { BuildPlan, QueuedPreviewJob } from "../types/preview"
 
 const repository = {
@@ -171,6 +174,37 @@ describe("production observability composition", () => {
       expect(() => obs.sink(input as never)).not.toThrow()
     }
     expect(obs.metrics.snapshot().counters.jobs_started_total).toBe(0)
+    expect(lines).toEqual([])
+  })
+
+  it("writes only events with the worker-log schema", () => {
+    const lines: string[] = []
+    const obs = composeWorkerObservability({ write: (l) => lines.push(l) })
+    obs.sink({ schema: "other", event: "job_completed" } as never)
+    obs.sink({ event: "job_completed", token: "ghp_secret" } as never)
+    expect(lines).toEqual([])
+    obs.sink(event)
+    expect(lines).toHaveLength(1)
+  })
+
+  it("the default writer drops lines under back-pressure instead of waiting", () => {
+    const written: string[] = []
+    const stream = {
+      writableNeedDrain: false,
+      write: (chunk: string) => {
+        written.push(chunk)
+        return true
+      },
+    }
+    const writer = createDropOnBackpressureWriter(stream)
+    writer("a")
+    stream.writableNeedDrain = true
+    writer("b")
+    writer("c")
+    stream.writableNeedDrain = false
+    writer("d")
+    expect(written).toEqual(["a\n", "d\n"])
+    expect(writer.dropped()).toBe(2)
   })
 
   it("writes the metrics snapshot as one line without ids", () => {

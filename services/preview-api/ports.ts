@@ -48,7 +48,7 @@ export interface PreviewQueueLease {
   attempts: number
   /**
    * Milliseconds the job was runnable but waiting for a worker, measured by
-   * the queue on its own clock when it granted this lease. Absent when the
+   * the queue on its own clock (never a worker's) when it granted this lease. Absent when the
    * queue cannot tell (never a guessed zero).
    * - first attempt: time since the job was enqueued;
    * - retry after `release`: time since the retry became available, so the
