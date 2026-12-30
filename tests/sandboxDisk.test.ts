@@ -856,6 +856,105 @@ describe("LoopbackSandboxDiskManager", () => {
         )
       })
 
+      it("does not hold the allocation lock while a slow removal runs", async () => {
+        let removalStarted!: () => void
+        let finishRemoval!: () => void
+        const started = new Promise<void>((r) => (removalStarted = r))
+        const gate = new Promise<void>((r) => (finishRemoval = r))
+        let blocking = false
+        const disks = manager(Number.MAX_SAFE_INTEGER, {
+          removeDirectory: async (candidate) => {
+            if (!blocking) {
+              await rm(path.join(candidate, ".peephole-sandbox.json"), {
+                force: true,
+              })
+              throw Object.assign(new Error("EIO: injected"), { code: "EIO" })
+            }
+            removalStarted()
+            await gate
+            await rm(candidate, { recursive: true, force: false })
+          },
+        })
+        const doomed = await disks.createAllocation({
+          expectedOutsideBytes: 10,
+        })
+        await expect(disks.destroyAllocation(doomed)).rejects.toThrow(/EIO/)
+        blocking = true
+
+        const sweep = disks.reapRetiredAllocations()
+        await started // the slow removal is running now
+        // New work must be admitted (this needs the allocation lock) while it runs.
+        const admitted = await Promise.race([
+          disks.createAllocation({ expectedOutsideBytes: 10 }),
+          new Promise<"blocked">((r) => setTimeout(() => r("blocked"), 3_000)),
+        ])
+        expect(admitted).not.toBe("blocked")
+        finishRemoval()
+        await expect(sweep).resolves.toBe(1)
+      })
+
+      it("leaves a bundle alone while destroyAllocation in this process is removing it", async () => {
+        let markerRemoved!: () => void
+        let release!: () => void
+        const reached = new Promise<void>((r) => (markerRemoved = r))
+        const gate = new Promise<void>((r) => (release = r))
+        const calls: string[] = []
+        const disks = manager(Number.MAX_SAFE_INTEGER, {
+          removeDirectory: async (candidate) => {
+            calls.push(candidate)
+            await rm(path.join(candidate, ".peephole-sandbox.json"), {
+              force: true,
+            })
+            markerRemoved()
+            await gate
+            await rm(candidate, { recursive: true, force: true })
+          },
+        })
+        const doomed = await disks.createAllocation({
+          expectedOutsideBytes: 10,
+        })
+        const destroying = disks.destroyAllocation(doomed)
+        await reached
+        await expect(disks.reapRetiredAllocations()).resolves.toBe(0)
+        expect(calls).toHaveLength(1) // only the destroyer's own removal
+        release()
+        await destroying
+        await expect(disks.reapRetiredAllocations()).resolves.toBe(0)
+      })
+
+      it("keeps every ownership, mount and loop-device proof: a retired bundle with an attached loop device is neither removed nor does it stop the others", async () => {
+        const removed: string[] = []
+        const disks = manager(Number.MAX_SAFE_INTEGER, {
+          removeDirectory: async (candidate) => {
+            removed.push(candidate)
+            await rm(candidate, { recursive: true, force: true })
+          },
+        })
+        const busy = path.join(
+          bundlesRootDir,
+          `.peephole-destroying-${"d".repeat(32)}`,
+        )
+        await mkdir(busy)
+        await writeFile(path.join(busy, "workspace.img"), "")
+        tools.loop = {
+          name: "/dev/loop7",
+          backingFile: path.join(busy, "workspace.img"),
+        }
+        const fine = path.join(
+          bundlesRootDir,
+          `.peephole-destroying-${"e".repeat(32)}`,
+        )
+        await mkdir(fine)
+        await writeFile(path.join(fine, "workspace.img"), "")
+
+        await expect(disks.reapRetiredAllocations()).rejects.toThrow(
+          /loop device/,
+        )
+        await expect(lstat(busy)).resolves.toMatchObject({})
+        await expect(lstat(fine)).rejects.toMatchObject({ code: "ENOENT" })
+        expect(removed).toEqual([fine])
+      })
+
       it("does not touch live allocations or transaction temporaries, and is a no-op without a root", async () => {
         const disks = manager()
         const live = await disks.createAllocation({ expectedOutsideBytes: 10 })

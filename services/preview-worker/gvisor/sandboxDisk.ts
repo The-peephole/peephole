@@ -25,6 +25,7 @@ const MIB = 1024 * 1024
 const GIB = 1024 * MIB
 const COMMAND_TIMEOUT_MS = 30_000
 const ALLOCATION_LOCK_TIMEOUT_MS = 10_000
+const MAX_RETIRED_PER_SWEEP = 20
 const UNKNOWN_LOCK_STALE_MS = 5 * 60_000
 const BUNDLE_NAME_PATTERN = /^peephole-([a-f\d]{32})$/
 const TEMPORARY_ALLOCATION_NAME_PATTERN =
@@ -171,6 +172,8 @@ export class LoopbackSandboxDiskManager implements SandboxDiskManager {
   ) => Promise<void>
   private readonly syncDirectory: (candidate: string) => Promise<void>
   private readonly removeDirectory: (candidate: string) => Promise<void>
+  /** Retired bundles that destroyAllocation() in this process is removing now. */
+  private readonly retiredInFlight = new Set<string>()
 
   constructor(options: LoopbackSandboxDiskManagerOptions = {}) {
     this.bundlesRootDir = options.bundlesRootDir ?? "/var/lib/peephole/jobs"
@@ -496,39 +499,75 @@ export class LoopbackSandboxDiskManager implements SandboxDiskManager {
           "Retired allocation path already exists; refusing to replace it.",
         )
       }
-      await rename(owned.bundleDir, retired)
-      await this.syncDirectory(root)
+      // Registered before the lock is released, so the periodic sweep never
+      // races this destroyer's own removal of the same directory.
+      this.retiredInFlight.add(retired)
+      try {
+        await rename(owned.bundleDir, retired)
+        await this.syncDirectory(root)
+      } catch (error) {
+        this.retiredInFlight.delete(retired)
+        throw error
+      }
     })
-    await this.removeDirectory(retired)
-    await this.syncDirectory(root)
+    try {
+      await this.removeDirectory(retired)
+      await this.syncDirectory(root)
+    } finally {
+      this.retiredInFlight.delete(retired)
+    }
   }
 
   /**
    * Periodic counterpart of the retired-bundle part of recoverAllocationLock():
    * a removal that failed in destroyAllocation() otherwise keeps the bundle's
-   * bytes until the next process start. Every retired bundle is attempted even
-   * if one cannot be removed (an unsafe one is left in place, fail closed);
-   * the first failure is rethrown afterwards so it stays visible. Temporary
-   * transaction directories are not touched here. Returns the number removed.
+   * bytes until the next process start.
+   *
+   * The allocation lock is held only while the ownership, path, mount and
+   * loop-device proofs run (the same checks as startup recovery); the slow
+   * recursive removal happens after it is released, exactly like the removal
+   * in destroyAllocation(), because other callers give up after
+   * ALLOCATION_LOCK_TIMEOUT_MS and a multi-gigabyte removal must not make new
+   * jobs fail. Bundles that destroyAllocation() in this process is removing are
+   * skipped. At most MAX_RETIRED_PER_SWEEP are handled per call, every one is
+   * attempted even if another is unsafe (left in place, fail closed), and the
+   * first failure is rethrown afterwards so it stays visible. Temporary
+   * transaction directories are not touched. Returns the number removed.
    */
   async reapRetiredAllocations(): Promise<number> {
     const root = await realpath(this.bundlesRootDir).catch(() => null)
     if (!root) return 0
-    let removed = 0
     let firstFailure: unknown
+    const verified: string[] = []
     await this.withAllocationLock(async () => {
       const entries = await readdir(root, { withFileTypes: true })
       for (const entry of entries) {
+        if (verified.length >= MAX_RETIRED_PER_SWEEP) break
         if (!RETIRED_ALLOCATION_NAME_PATTERN.test(entry.name)) continue
         const candidate = path.join(root, entry.name)
+        if (this.retiredInFlight.has(candidate)) continue
         try {
-          await this.removeRetiredAllocation(root, candidate)
-          if (!(await pathExists(candidate))) removed += 1
+          if (await this.verifyRetiredAllocation(root, candidate)) {
+            verified.push(candidate)
+            this.retiredInFlight.add(candidate)
+          }
         } catch (error) {
           firstFailure ??= error
         }
       }
     })
+    let removed = 0
+    for (const candidate of verified) {
+      try {
+        await this.removeDirectory(candidate)
+        await this.syncDirectory(root)
+        removed += 1
+      } catch (error) {
+        firstFailure ??= error
+      } finally {
+        this.retiredInFlight.delete(candidate)
+      }
+    }
     if (firstFailure !== undefined) throw firstFailure
     return removed
   }
@@ -561,6 +600,21 @@ export class LoopbackSandboxDiskManager implements SandboxDiskManager {
     root: string,
     candidate: string,
   ): Promise<void> {
+    if (await this.verifyRetiredAllocation(root, candidate)) {
+      await this.removeDirectory(candidate)
+      await this.syncDirectory(root)
+    }
+  }
+
+  /**
+   * Every ownership, path, mount and loop-device proof that must hold before a
+   * retired bundle may be deleted. Returns false when it has already vanished.
+   * Runs under the allocation lock; the removal itself does not need it.
+   */
+  private async verifyRetiredAllocation(
+    root: string,
+    candidate: string,
+  ): Promise<boolean> {
     const expectedRoot = await realpath(this.bundlesRootDir)
     if (
       root !== expectedRoot ||
@@ -581,7 +635,7 @@ export class LoopbackSandboxDiskManager implements SandboxDiskManager {
         throw error
       },
     )
-    if (!stats) return
+    if (!stats) return false
     if (!stats.isDirectory() || stats.isSymbolicLink()) {
       throw new Error(
         "Peephole-shaped retired allocation is not an ordinary directory.",
@@ -611,8 +665,7 @@ export class LoopbackSandboxDiskManager implements SandboxDiskManager {
         "Refusing to remove a retired allocation with an attached loop device.",
       )
     }
-    await this.removeDirectory(candidate)
-    await this.syncDirectory(root)
+    return true
   }
 
   private async removeTransactionalTemporaryDirectory(
