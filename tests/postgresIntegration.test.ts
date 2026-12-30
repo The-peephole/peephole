@@ -173,6 +173,70 @@ describeWithPostgres("PostgreSQL integration", () => {
     )
   })
 
+  it("reports queue wait on the database clock for fresh, retried and recovered leases", async () => {
+    const store = new PostgresPreviewJobStore(database)
+    const queue = new PostgresPreviewQueue(database)
+    const job = createJob()
+    jobIds.push(job.id)
+    await store.createOrGet({
+      requesterId: job.requesterId,
+      idempotencyKey: `request-${job.id}`,
+      requestFingerprint: `fingerprint-${job.id}`,
+      job,
+    })
+    const HOUR = 3_600_000
+    const age = async (column: string, interval: string) => {
+      await database.query(
+        `UPDATE peephole_preview_queue
+         SET ${column} = now() - interval '${interval}'
+         WHERE job_id = $1`,
+        [job.id],
+      )
+    }
+
+    // First attempt: time since the job was enqueued. Backdate it so that this
+    // job is the oldest runnable row and the measurement is deterministic.
+    await age("created_at", "1 hour")
+    await age("available_at", "1 hour")
+    // The worker clock is two hours ahead of the database: the wait must still
+    // be measured on the database clock (about one hour), not inflated.
+    const fresh = await queue.lease(
+      "integration-wait-a",
+      new Date(Date.now() + 2 * HOUR),
+      5_000,
+    )
+    expect(fresh?.job.jobId).toBe(job.id)
+    expect(fresh?.attempts).toBe(1)
+    expect(fresh?.queueWaitMs).toBeGreaterThanOrEqual(HOUR)
+    expect(fresh?.queueWaitMs).toBeLessThan(HOUR + 120_000)
+
+    // Retry after release: measured from when the retry became available, not
+    // from the original enqueue and not including the retry delay.
+    await expect(
+      queue.release(
+        job.id,
+        "integration-wait-a",
+        new Date(Date.now() - 2 * HOUR),
+        1,
+      ),
+    ).resolves.toBe(true)
+    const retried = await queue.lease("integration-wait-a", new Date(), 5_000)
+    expect(retried?.attempts).toBe(2)
+    expect(retried?.queueWaitMs).toBeGreaterThanOrEqual(2 * HOUR)
+    expect(retried?.queueWaitMs).toBeLessThan(2 * HOUR + 120_000)
+
+    // Recovery of an expired lease: measured from the moment it expired.
+    await age("lease_expires_at", "30 minutes")
+    const recovered = await queue.lease("integration-wait-b", new Date(), 5_000)
+    expect(recovered?.attempts).toBe(3)
+    expect(recovered?.queueWaitMs).toBeGreaterThanOrEqual(HOUR / 2)
+    expect(recovered?.queueWaitMs).toBeLessThan(HOUR / 2 + 120_000)
+
+    await expect(
+      queue.acknowledge(job.id, "integration-wait-b", 3),
+    ).resolves.toBe(true)
+  })
+
   it("rolls back job persistence when queue insertion cannot commit", async () => {
     const job = createJob()
     jobIds.push(job.id)

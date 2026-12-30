@@ -1,4 +1,5 @@
 import { PreviewJobWorker } from "../worker"
+import type { WorkerLogEvent } from "../workerLog"
 import { ArchiveByteStore } from "../local/archiveByteStore"
 import { CommandExecutionError } from "../local/commandRunner"
 import { ExtractionState } from "../local/extractionState"
@@ -49,6 +50,8 @@ export interface ComposeProductionWorkerOptions {
   rootfsCopier?: GVisorSandboxProvisionerOptions["rootfsCopier"]
   /** Portable-test seam; production uses descriptor-based uid/gid changes. */
   normalizeWorkspaceOwnership?: GVisorSandboxProvisionerOptions["normalizeWorkspaceOwnership"]
+  /** Structured worker log sink (see workerLog.ts); never required. */
+  log?: (event: WorkerLogEvent) => void
 }
 
 /**
@@ -115,6 +118,7 @@ export function composeProductionWorker(
       storageDir: options.artifactStorageDir,
     }),
     {
+      log: options.log,
       cleanup: (job) => {
         byteStore.delete(job.repository.commitSha)
         extraction.delete(job.jobId)
