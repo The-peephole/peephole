@@ -99,6 +99,13 @@ export interface SandboxDiskManager {
   listOwnedAllocations(): Promise<SandboxDiskAllocation[]>
   destroyAllocation(allocation: SandboxDiskAllocation): Promise<void>
   recoverAllocationLock(): Promise<void>
+  /**
+   * Finishes the removal of bundles that destroyAllocation() retired but could
+   * not delete. Safe to run periodically in a live process (it only touches
+   * `.peephole-destroying-*` directories and takes the allocation lock).
+   * Optional so that test doubles need not implement it.
+   */
+  reapRetiredAllocations?(): Promise<number>
 }
 
 export interface LoopbackSandboxDiskManagerOptions {
@@ -494,6 +501,36 @@ export class LoopbackSandboxDiskManager implements SandboxDiskManager {
     })
     await this.removeDirectory(retired)
     await this.syncDirectory(root)
+  }
+
+  /**
+   * Periodic counterpart of the retired-bundle part of recoverAllocationLock():
+   * a removal that failed in destroyAllocation() otherwise keeps the bundle's
+   * bytes until the next process start. Every retired bundle is attempted even
+   * if one cannot be removed (an unsafe one is left in place, fail closed);
+   * the first failure is rethrown afterwards so it stays visible. Temporary
+   * transaction directories are not touched here. Returns the number removed.
+   */
+  async reapRetiredAllocations(): Promise<number> {
+    const root = await realpath(this.bundlesRootDir).catch(() => null)
+    if (!root) return 0
+    let removed = 0
+    let firstFailure: unknown
+    await this.withAllocationLock(async () => {
+      const entries = await readdir(root, { withFileTypes: true })
+      for (const entry of entries) {
+        if (!RETIRED_ALLOCATION_NAME_PATTERN.test(entry.name)) continue
+        const candidate = path.join(root, entry.name)
+        try {
+          await this.removeRetiredAllocation(root, candidate)
+          if (!(await pathExists(candidate))) removed += 1
+        } catch (error) {
+          firstFailure ??= error
+        }
+      }
+    })
+    if (firstFailure !== undefined) throw firstFailure
+    return removed
   }
 
   async recoverAllocationLock(): Promise<void> {

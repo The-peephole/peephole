@@ -4,6 +4,7 @@ import {
   mkdtemp,
   readFile,
   readdir,
+  rename,
   rm,
   symlink,
   writeFile,
@@ -783,6 +784,92 @@ describe("LoopbackSandboxDiskManager", () => {
       await disks.recoverAllocationLock()
       await expect(lstat(retired)).rejects.toMatchObject({ code: "ENOENT" })
       await expect(lstat(next.bundleDir)).resolves.toMatchObject({})
+    })
+
+    describe("periodic sweep of retired allocations (no restart needed)", () => {
+      const failOnce = () => {
+        const state = { failing: true, attempts: 0 }
+        const removeDirectory = async (candidate: string) => {
+          state.attempts += 1
+          if (state.failing) {
+            await rm(path.join(candidate, ".peephole-sandbox.json"), {
+              force: true,
+            })
+            throw Object.assign(new Error("EIO: injected"), { code: "EIO" })
+          }
+          await rm(candidate, { recursive: true, force: false })
+        }
+        return { state, removeDirectory }
+      }
+
+      it("retries a failed removal on every sweep and succeeds once the cause is gone", async () => {
+        const { state, removeDirectory } = failOnce()
+        const disks = manager(Number.MAX_SAFE_INTEGER, { removeDirectory })
+        const doomed = await disks.createAllocation({
+          expectedOutsideBytes: 10,
+        })
+        await expect(disks.destroyAllocation(doomed)).rejects.toThrow(/EIO/)
+        const retired = path.join(
+          bundlesRootDir,
+          `.peephole-destroying-${doomed.allocationId}`,
+        )
+
+        // still failing: visible every time, nothing removed, nothing unsafe done
+        await expect(disks.reapRetiredAllocations()).rejects.toThrow(/EIO/)
+        await expect(disks.reapRetiredAllocations()).rejects.toThrow(/EIO/)
+        await expect(lstat(retired)).resolves.toMatchObject({})
+        expect(state.attempts).toBe(3)
+
+        state.failing = false
+        await expect(disks.reapRetiredAllocations()).resolves.toBe(1)
+        await expect(lstat(retired)).rejects.toMatchObject({ code: "ENOENT" })
+        await expect(disks.reapRetiredAllocations()).resolves.toBe(0)
+      })
+
+      it("keeps going past an unsafe retired entry and leaves it untouched", async () => {
+        const { state, removeDirectory } = failOnce()
+        state.failing = false
+        const disks = manager(Number.MAX_SAFE_INTEGER, { removeDirectory })
+        const target = path.join(bundlesRootDir, "operator-owned")
+        await mkdir(target)
+        await writeFile(path.join(target, "keep"), "safe")
+        await symlink(
+          target,
+          path.join(bundlesRootDir, `.peephole-destroying-${"c".repeat(32)}`),
+          "junction",
+        )
+        const doomed = await disks.createAllocation({
+          expectedOutsideBytes: 10,
+        })
+        const retired = path.join(
+          bundlesRootDir,
+          `.peephole-destroying-${doomed.allocationId}`,
+        )
+        await rename(doomed.bundleDir, retired)
+
+        await expect(disks.reapRetiredAllocations()).rejects.toThrow(
+          /not an ordinary directory/,
+        )
+        await expect(lstat(retired)).rejects.toMatchObject({ code: "ENOENT" })
+        await expect(readFile(path.join(target, "keep"), "utf8")).resolves.toBe(
+          "safe",
+        )
+      })
+
+      it("does not touch live allocations or transaction temporaries, and is a no-op without a root", async () => {
+        const disks = manager()
+        const live = await disks.createAllocation({ expectedOutsideBytes: 10 })
+        const temporary = path.join(
+          bundlesRootDir,
+          `.peephole-allocating-${"a".repeat(32)}-${"b".repeat(32)}`,
+        )
+        await mkdir(temporary)
+        await expect(disks.reapRetiredAllocations()).resolves.toBe(0)
+        await expect(lstat(live.bundleDir)).resolves.toMatchObject({})
+        await expect(lstat(temporary)).resolves.toMatchObject({})
+        await rm(bundlesRootDir, { recursive: true, force: true })
+        await expect(manager().reapRetiredAllocations()).resolves.toBe(0)
+      })
     })
 
     it("still fails closed on a corrupt live bundle while another one is retired", async () => {
