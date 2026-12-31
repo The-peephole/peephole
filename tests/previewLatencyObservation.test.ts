@@ -179,6 +179,27 @@ describe("end-to-end latency observation (M6)", () => {
     expect(h.records).toHaveLength(1)
   })
 
+  it("a request that lost the creation race (the store says created=false for a ready job) is not counted", async () => {
+    const h = harness()
+    const first = await toPublishing(h)
+    await h.control.complete(first, "artifact-0001")
+    h.records.length = 0
+    // the first look-up misses (the race), the insert then finds the other request's job
+    vi.spyOn(h.store, "getByIdempotencyKey").mockResolvedValue(null)
+    vi.spyOn(h.store, "createOrGet").mockImplementation(async (input) => ({
+      created: false,
+      job: input.job,
+    }))
+    const raced = await h.control.create(
+      request,
+      "request-0000000003",
+      requester,
+    )
+    expect(raced.created).toBe(false)
+    expect(raced.job.status).toBe("ready")
+    expect(h.records).toEqual([])
+  })
+
   it("a failing or invalid monotonic clock leaves the hit observed with an unknown duration, never 0", async () => {
     for (const monotonic of [
       () => Number.NaN,

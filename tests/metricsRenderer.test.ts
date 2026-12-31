@@ -50,9 +50,9 @@ describe("the trusted renderer", () => {
     const result = renderer.render(activeSnapshot())
     expect(result.ok).toBe(true)
     if (!result.ok) return
-    expect(result.series).toBe(151)
-    expect(renderer.seriesCount).toBe(151)
-    expect(parseExposition(result.text)).toHaveLength(12)
+    expect(result.series).toBe(188)
+    expect(renderer.seriesCount).toBe(188)
+    expect(parseExposition(result.text)).toHaveLength(14)
   })
   it("passes every registered label value, at its own position", () => {
     const allowed = new Set(
@@ -86,7 +86,7 @@ describe("the trusted renderer", () => {
     if (!joined.ok) return
     const both = createMetricsRenderer([...own, ...WORKER_METRIC_DEFINITIONS])
     const result = both.render(joined.snapshot)
-    expect(result.ok && result.series).toBe(152)
+    expect(result.ok && result.series).toBe(189)
     // but not through a renderer that only knows the worker catalogue
     expect(renderer.render(joined.snapshot)).toEqual({
       ok: false,

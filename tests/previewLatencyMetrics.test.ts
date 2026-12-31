@@ -64,6 +64,24 @@ describe("peephole_preview_end_to_end_seconds", () => {
     expect(counts(registry).ready_miss).toBe(1)
   })
 
+  it("the observer itself refuses an unknown duration (the registry is not what protects it)", () => {
+    const calls: unknown[][] = []
+    const observer = createPreviewLatencyObserver({
+      observe: (...args: unknown[]) => void calls.push(args),
+    } as never)
+    for (const bad of [
+      undefined,
+      -1,
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      "5" as unknown as number,
+    ])
+      observer.record("failed", bad)
+    expect(calls).toEqual([])
+    observer.record("failed", 1500)
+    expect(calls).toEqual([[PREVIEW_END_TO_END, { result: "failed" }, 1.5]])
+  })
+
   it("an unknown result creates no series and does not throw", () => {
     const { registry, observer } = setup()
     expect(() =>
