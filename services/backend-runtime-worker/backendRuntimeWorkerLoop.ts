@@ -4,6 +4,10 @@ import type {
 } from "../backend-runtime-api/ports"
 import type { QueuedBackendRuntime } from "../../types/backendRuntime"
 import type { BackendRuntimeRunOptions } from "./backendRuntimeSupervisor"
+import {
+  notifyActivity,
+  type WorkerLoopActivity,
+} from "../shared/workerActivity"
 
 export interface BackendRuntimeExecutor {
   run(
@@ -21,6 +25,8 @@ export interface BackendRuntimeWorkerLoopOptions {
   now?: () => Date
   wait?: (milliseconds: number, signal: AbortSignal) => Promise<void>
   onError?: (error: unknown) => void
+  /** Readiness bookkeeping only; never affects the loop. */
+  activity?: WorkerLoopActivity
 }
 
 const DEFAULT_LEASE_MS = 210_000
@@ -43,6 +49,7 @@ export class BackendRuntimeWorkerLoop {
   private readonly leaseMs: number
   private readonly pollIntervalMs: number
   private readonly retryDelayMs: number
+  private readonly activity: WorkerLoopActivity | undefined
   private readonly maxAttempts: number
   private readonly now: () => Date
   private readonly wait: (
@@ -84,11 +91,13 @@ export class BackendRuntimeWorkerLoop {
     this.now = options.now ?? (() => new Date())
     this.wait = options.wait ?? waitForAbortableDelay
     this.onError = options.onError ?? (() => undefined)
+    this.activity = options.activity
   }
 
   /** Returns true when a queue item was leased, including a released retry. */
   async runOnce(signal?: AbortSignal): Promise<boolean> {
     signal?.throwIfAborted()
+    notifyActivity(() => this.activity?.polling(this.pollIntervalMs))
     const lease = await this.queue.lease(
       this.workerId,
       this.now(),
@@ -104,6 +113,19 @@ export class BackendRuntimeWorkerLoop {
   }
 
   async runUntilStopped(signal: AbortSignal): Promise<void> {
+    const onAbort = () => notifyActivity(() => this.activity?.draining())
+    notifyActivity(() => this.activity?.started())
+    signal.addEventListener("abort", onAbort, { once: true })
+    if (signal.aborted) onAbort()
+    try {
+      await this.runLoop(signal)
+    } finally {
+      signal.removeEventListener("abort", onAbort)
+      notifyActivity(() => this.activity?.stopped())
+    }
+  }
+
+  private async runLoop(signal: AbortSignal): Promise<void> {
     while (!signal.aborted) {
       try {
         const processed = await this.runOnce(signal)
@@ -125,6 +147,7 @@ export class BackendRuntimeWorkerLoop {
     lease: BackendRuntimeQueueLease,
     shutdown?: AbortSignal,
   ): Promise<void> {
+    notifyActivity(() => this.activity?.leaseStarted(this.leaseMs))
     const controller = new AbortController()
     const signal = shutdown
       ? AbortSignal.any([shutdown, controller.signal])
@@ -134,15 +157,14 @@ export class BackendRuntimeWorkerLoop {
     let renewal: Promise<void> | undefined
     const renew = async () => {
       try {
-        if (
-          !(await this.queue.renew(
-            lease.job.runtimeId,
-            this.workerId,
-            lease.attempts,
-            this.leaseMs,
-          ))
+        const renewed = await this.queue.renew(
+          lease.job.runtimeId,
+          this.workerId,
+          lease.attempts,
+          this.leaseMs,
         )
-          controller.abort()
+        if (renewed) notifyActivity(() => this.activity?.leaseRenewed())
+        else controller.abort()
       } catch (error) {
         this.onError(error)
         controller.abort()
@@ -185,6 +207,7 @@ export class BackendRuntimeWorkerLoop {
       throw error
     } finally {
       stopped = true
+      notifyActivity(() => this.activity?.leaseFinished())
       clearTimeout(timer)
       await renewal
     }

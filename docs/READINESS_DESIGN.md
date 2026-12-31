@@ -1,4 +1,4 @@
-# Readiness design (decided 2026-12-31; implementation in a separate Draft PR)
+# Readiness design (decided 2026-12-31; implemented in #91)
 
 Scope: `/readyz` of the production preview API. No metrics endpoint and no exporter.
 

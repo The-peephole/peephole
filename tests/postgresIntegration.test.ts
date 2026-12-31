@@ -12,6 +12,7 @@ import { PostgresPreviewJobStore } from "../services/preview-api/postgres/jobSto
 import { applyPostgresMigrations } from "../services/preview-api/postgres/migrate"
 import { PostgresProductionArtifactStore } from "../services/preview-api/postgres/productionArtifactStore"
 import { PostgresPreviewQueue } from "../services/preview-api/postgres/queue"
+import { ReadinessProbe, databaseCheck } from "../services/production/readiness"
 import { PreviewControlPlane } from "../services/preview-api/controlPlane"
 import {
   FixedWindowPreviewQuota,
@@ -239,6 +240,29 @@ describeWithPostgres("PostgreSQL integration", () => {
     await expect(
       queue.acknowledge(job.id, "integration-wait-b", 3),
     ).resolves.toBe(true)
+  })
+
+  it("readiness: the database check follows a real pool, including a closed one", async () => {
+    const pool = new PgPoolDatabase(
+      readPostgresConfig({
+        PEEPHOLE_DATABASE_URL: connectionString,
+        PEEPHOLE_DATABASE_POOL_SIZE: "2",
+      }).pool,
+    )
+    const lines: string[] = []
+    const probe = new ReadinessProbe({
+      checks: [databaseCheck([() => pool.ping()])],
+      cacheMs: 0,
+      log: (line) => lines.push(line),
+    })
+    await expect(probe.isReady()).resolves.toBe(true)
+    await pool.close()
+    await expect(probe.isReady()).resolves.toBe(false)
+    await expect(probe.isReady()).resolves.toBe(false)
+    expect(lines).toEqual([
+      "[peephole] readiness: ready",
+      "[peephole] readiness: not ready (database)",
+    ])
   })
 
   describe("artifact cache purge", () => {
