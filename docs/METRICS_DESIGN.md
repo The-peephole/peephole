@@ -2,20 +2,32 @@
 
 Status: design only, written at `main` `48319a3`. No product code, configuration, dependency or deployment changes with this document.
 It builds on `docs/P3_OBSERVABILITY_INVENTORY.md`, `docs/READINESS_DESIGN.md` and the P2D documents. Every statement about the current code was read
-from the source at that commit; figures marked **estimate** are not measured.
+from the source at that commit (revised after review: series counts are computed, performance figures are hypotheses to be measured in M2).
 
-## 0. Summary of the proposal
+## 0. Summary and the decisions settled by the owner
 
-- Add a **pull-based, in-process metrics registry** with a **fixed series set**, rendered as Prometheus text exposition by a small in-house formatter.
-  No new runtime dependency.
-- Serve it from a **separate listener bound to loopback only, off by default**. It is not a route on the API port, and `/healthz` and `/readyz` are
-  untouched.
-- Reuse what exists: the worker log events and the aggregator in `services/preview-worker/workerMetrics.ts`, the worker-loop activity trackers, the
-  readiness probe, and the allocator and lease accessors. Add instrumentation only where a question cannot be answered today (end-to-end latency,
-  admissions, queue depth and age, duplicates in flight, sandbox admission refusals, lease recovery).
-- Database-derived gauges are refreshed by a **collector on a timer** (bounded query, timeout, one outstanding run), never inside a scrape or a
-  request. A scrape only reads values already in memory.
-- Everything that records is wrapped so that it cannot throw into, delay, or change the outcome of a request, a job, a lease or a cleanup.
+Proposal: a **pull-based, in-process registry with a fixed series set**, rendered as Prometheus text exposition by a small in-house formatter, served from a
+**separate loopback-only listener that is off by default** (a route on the API port is not used; `/healthz` and `/readyz` are untouched). Existing data is reused
+first (worker log events and the aggregator in `services/preview-worker/workerMetrics.ts`, the loop activity trackers, the readiness probe, the allocator and
+lease accessors). New instrumentation is added only where a question cannot be answered today. Database-derived and host gauges come from a **collector on a timer**
+(bounded, timed out, one run outstanding, with its own freshness series); a scrape only reads memory. Recording is wrapped so that it cannot change the outcome of
+a request, a job, a lease or a cleanup.
+
+**Settled by the owner (this revision):**
+
+1. Prometheus text exposition is adopted.
+2. A fixed registry of our own and a light formatter are adopted. **No new runtime dependency.**
+3. External collectors, Grafana and alerting are deferred; nothing here requires them.
+4. v1 centres on the full execution metrics of **Static Preview**; full-stack and backend get the **common queue and worker-state series** first
+   (queue depth, oldest age, expired leases, worker loop states), not their own event series.
+5. The existing **single-process** structure stays. **Splitting the process is out of scope.** Section 5 still states the aggregation rules, so a later split does
+   not silently produce wrong sums.
+6. Minimal supporting code changes are allowed, but they are **separate, individually reviewable PRs** that come before the milestone that needs them (section 11.3),
+   not part of the recording code.
+
+**Corrections made in this revision (review items A-E):** every metric now has an explicit cross-process aggregation rule (section 5, no blanket "sum"); the series
+count is computed, not estimated (567, not "300-500"; section 8); collector values distinguish *unknown* from *zero* and carry their own freshness (section 8.4);
+performance statements are hypotheses to be measured in M2, not results (section 8.3); the isolation limits of a same-process listener are stated (section 9).
 
 ## 1. What can be observed today (verified in the source)
 
@@ -60,7 +72,7 @@ from the source at that commit; figures marked **estimate** are not measured.
 | D. OpenTelemetry SDK/exporter | standard tracing + metrics | large dependency tree, usually pushes to a collector, tracing is out of scope here | rejected for v1 |
 | E. Push to a hosted monitoring service | no scraper to run | external service, cost, data leaves the host, credentials | out of scope (owner decision; not assumed) |
 
-Consumer: nothing is required to exist. A self-hosted Prometheus-compatible scraper or agent on the same host is the natural consumer; choosing and running one is a
+**Decided by the owner: option B, no new dependency.** Consumer: nothing is required to exist. A self-hosted Prometheus-compatible scraper or agent on the same host is the natural consumer; choosing and running one is a
 separate owner decision. The formatter output is also readable with `curl` for the verification runs.
 
 Units: Prometheus base units. The aggregator keeps milliseconds internally; the formatter converts to seconds (`_seconds`) and bytes. Histogram buckets are exposed
@@ -83,20 +95,53 @@ cumulatively with `le`, `_sum`, `_count`, using the existing 15 bounds (0.005 s 
   loopback-only is the default. Aggregate numbers about requesters (for example "most active jobs of one requester") are single integers without identity.
 - `peephole_build_info{version}` carries the package version only (one series); no commit, path or host name.
 
-## 5. Ownership and the process model
+## 5. Process model and aggregation semantics
 
-The same code must be right when API and workers share a process (today) and when they do not. Three kinds of series, distinguished by **name**:
+Today one Node process runs the API, all worker loops, maintenance, the artifact host and the TLS-ask server. That stays (settled). The P2D documents still describe
+API and workers as separate processes, so this section defines what every series means **if several processes ever report**; it prevents a later split from
+producing wrong numbers. Nothing in v1 implements multi-process behaviour.
 
-| Kind | Name prefix | Meaning when several processes exist | Examples |
-| --- | --- | --- | --- |
-| Process-local counters/histograms/gauges | `peephole_` | a scraper sums them across processes | HTTP requests, worker events, in-flight jobs, event-loop delay, memory |
-| Shared state read from PostgreSQL | `peephole_shared_` | every process reports the same value; **do not sum**; take any one | queue depth, oldest queued age, cache entries, duplicates in flight |
-| Host-local resources | `peephole_host_` | one value per host; the process that owns the resource reports it | sandbox disk, network leases, free bytes on the bundles filesystem |
+Name prefixes carry the ownership: `peephole_` = measured by this process; `peephole_shared_` = state read from PostgreSQL (the same fact seen by every
+process); `peephole_host_` = a resource of the host. Per-process identity is **not** a label (it would be a free-form value); a scraper's own target label
+identifies the source.
 
-Owners: the API composition owns HTTP and admission series; each worker loop family owns its event series (already true: the aggregator is fed by the worker sink);
-the maintenance task owns reaper/purge series; the collector (section 8) owns the shared and host series. A shared series is exported only by a process that has the
-database pool; with several processes the operator may disable the shared collector on all but one (`PEEPHOLE_METRICS_SHARED=0`), documented, default on.
-Per-process identity is **not** a label (it would be a free-form value); the scraper's own target label identifies the source.
+**There is no rule "sum everything".** Each series follows exactly one of these rules (the catalogue in section 6 and the table below name the rule per metric):
+
+| Rule | Meaning | Reason |
+| --- | --- | --- |
+| `sum` | add the values of all processes, per identical label set; histograms bucket by bucket together with `_sum` and `_count` (bounds are identical by construction) | counters and histograms count events that happened in exactly one process each |
+| `sum-by-label` | add per identical label set, but only combine with the other series of the same family that the formula needs | a gauge that counts things in this process (`worker_loops{family,state}`, in-flight requests) |
+| `ratio-of-sums` | never average ratios: compute numerator and denominator by `sum-by-label` first, then divide | `busy ratio = sum(loops{state="busy"}) / sum(loops{all states})`, which weights each process by its number of loops |
+| `max` | the worst process is the answer | collector age (staleness), event-loop `max` |
+| `oldest` | the minimum of a timestamp | `collector_last_success_timestamp_seconds` |
+| `one-source` | the value is a fact about shared state; take it from **one** reporter (the one with the lowest `collector_age_seconds`); **never add or average** | `peephole_shared_*` |
+| `host-one` | one value per host; take it from the process that owns the resource | `peephole_host_*` |
+| `per-process` | observe each process separately; **do not add and do not average**; for a fleet-wide bound only `max` of the same series is meaningful | memory, heap, uptime, event-loop quantiles |
+| `constant` | identical in all processes | `build_info`, `network_pool_capacity` |
+
+Event-loop delay is exported as three gauges `quantile="0.5"`, `"0.99"` and `"max"` computed by the process over its last window. Quantiles of different processes
+cannot be combined by sum or mean; only `max` of `quantile="max"` is a valid fleet statistic. Histogram-derived percentiles (`histogram_quantile`) are
+**estimates from fixed buckets** (linear interpolation inside a bucket): the error is bounded by the bucket width, which is large above 10 s (bounds 10, 30, 60, 120,
+300 s), so a p95 of install or build time can only be located within one bucket. They are not exact percentiles and the design does not rely on them as such.
+
+| Family (metric names) | Rule |
+| --- | --- |
+| all counters (`*_total`) of sections 6.1, 6.3, 6.5, 6.6, 6.7 | `sum` |
+| all histograms (`*_seconds` with `_bucket`) of sections 6.1-6.3 | `sum` |
+| `peephole_worker_loops{family,state}`, `peephole_http_requests_in_flight` | `sum-by-label` |
+| busy ratio of a worker family (derived in the query, not exported) | `ratio-of-sums` |
+| `peephole_collector_age_seconds`, `peephole_event_loop_delay_seconds{quantile="max"}`, `peephole_maintenance_tick_age_seconds` | `max` |
+| `peephole_collector_last_success_timestamp_seconds` | `oldest` |
+| `peephole_collector_last_run_ok` | `min` (any failing process shows) |
+| `peephole_shared_*` (queue depth, oldest age, expired leases, active jobs, duplicates, requester maximum, cache entries) | `one-source` |
+| `peephole_host_*` gauges (allocations, reserved bytes, free bytes, headroom, leases) | `host-one` |
+| `peephole_process_*`, `peephole_event_loop_delay_seconds{quantile="0.5"|"0.99"}` | `per-process` |
+| `peephole_readiness_check_ok{check}` | `min` (any process not ready shows) |
+| `peephole_github_quota_remaining` | `per-process` (each process has its own view of the gateway quota) |
+| `peephole_build_info`, `peephole_host_network_pool_capacity` | `constant` |
+
+With one process every rule collapses to "the value itself", which is why v1 can ship without any of this being exercised; the rules are written down so that the
+catalogue cannot later be read with the wrong one.
 
 ## 6. Metric catalogue (v1)
 
@@ -122,19 +167,19 @@ that already exists; "collector" = new timed read. Label sets are closed enumera
 | `peephole_worker_job_duration_seconds` | H | `outcome` | `job_completed`/`job_failed` `durationMs` (already in the event) | event: observe a field that is ignored today |
 | `peephole_worker_lease_recovered_total` | C | - | `lease_acquired.recovered` | event: count a field that is ignored today |
 | `peephole_worker_loops` | G | `family` static/backend/fullstack, `state` (5) | `WorkerLoopActivityTracker.state` | collector (reads the trackers) |
-| `peephole_worker_busy_ratio` | G | `family` | busy loops / loops | derived at scrape from the line above |
 
-The worker families other than `static` have no event stream today (only the loop activity). v1 covers `static` jobs fully and the other two families by loop state
-and by the shared queue gauges; their event series are a later milestone, not a promise.
+The busy ratio of a family is **derived in the query** from this gauge (`sum(loops{state="busy"}) / sum(loops)`, section 5), not exported. The worker families other than `static` have no
+event stream today (only the loop activity). v1 covers `static` jobs fully and the other two families by loop state and by the shared queue gauges (owner decision); their own event
+series are not part of v1.
 
 ### 6.2 End-to-end latency (the user-visible number)
 
 | Metric | Type | Labels | Source | Status |
 | --- | --- | --- | --- | --- |
-| `peephole_preview_end_to_end_seconds` | H | `outcome` ready/failed, `cache` hit/miss | elapsed from job creation to the terminal state | **new, needs a database-clock elapsed value** |
+| `peephole_preview_end_to_end_seconds` | H | `result` ready_hit/ready_miss/failed | elapsed from job creation to the terminal state | **new, needs a database-clock elapsed value** |
 
 Computing it with the worker's clock would break the cross-machine rule. The terminal-state update (`complete`/`fail` in the job store) can return
-`now() - created_at` from the database in the statement it already runs; a cache hit at admission is observed there with `cache="hit"` and the elapsed time of the
+`now() - created_at` from the database in the statement it already runs; a cache hit at admission is observed there with `result="ready_hit"` and the elapsed time of the
 admission itself. This needs a small, separate code change (milestone M6) and is called out in section 11.
 
 ### 6.3 API and admission (process-local; the API composition owns them)
@@ -142,7 +187,7 @@ admission itself. This needs a small, separate code change (milestone M6) and is
 | Metric | Type | Labels | Source | Status |
 | --- | --- | --- | --- | --- |
 | `peephole_http_requests_total` | C | `route`, `status_class` 2xx/3xx/4xx/5xx | `NodePreviewApiServer.handle` | event |
-| `peephole_http_request_duration_seconds` | H | `route` | same | event |
+| `peephole_http_request_duration_seconds` | H | `route` (the 11 routes other than `healthz` and `readyz`), own bounds 0.005, 0.025, 0.1, 0.25, 0.5, 1, 2.5, 5, 10 s | same | event |
 | `peephole_http_requests_in_flight` | G | - | same | event |
 | `peephole_admission_total` | C | `family`, `result` (see below) | control planes | event |
 
@@ -198,7 +243,18 @@ Not proposed: the number of live containers from `runsc list` (it spawns a proce
 | `peephole_github_quota_remaining` | G | - | gateway quota state | collector |
 | `peephole_github_cache_total` | C | `result` hit/miss/coalesced | gateway request cache | event (confirm in M4) |
 | `peephole_build_info` | G | `version` | package version | constant |
-| `peephole_metrics_scrapes_total`, `peephole_metrics_scrape_errors_total` | C | - | the metrics listener | event |
+| `peephole_metrics_scrapes_total`, `peephole_metrics_scrape_errors_total`, `peephole_metrics_render_rejected_total` | C | - | the metrics listener and renderer | event |
+
+### 6.7 Collector freshness (process-local; always present once metrics are on)
+
+| Metric | Type | Labels | Meaning |
+| --- | --- | --- | --- |
+| `peephole_collector_last_success_timestamp_seconds` | G | `collector` | wall-clock time of the last successful run; **omitted until the first success** |
+| `peephole_collector_age_seconds` | G | `collector` | seconds since the last success on the monotonic clock; **omitted until the first success** |
+| `peephole_collector_runs_total` | C | `collector`, `result` ok/error/timeout | runs by result; its zeros are real zeros |
+| `peephole_collector_last_run_ok` | G | `collector` | 1 or 0 after the first run; omitted before |
+
+`collector` is one of `shared_db`, `host_sandbox`, `host_network`, `process`, `readiness`, `github`. Rules for unknown, stale and failed values: section 8.4.
 
 ## 7. Baselines for the next features
 
@@ -223,7 +279,7 @@ existing P2D harness. The metrics make the comparison repeatable in production-l
 | Question | Metric(s) |
 | --- | --- |
 | Is there a backlog, and how old is it? | `shared_queue_depth{family,state}`, `shared_queue_oldest_available_age_seconds{family}`, `worker_queue_wait_seconds` |
-| Are workers saturated? | `worker_busy_ratio{family}`, `worker_loops{state}`, `worker_lease_duration_seconds` |
+| Are workers saturated? | busy ratio per family, derived as `sum(worker_loops{state="busy"}) / sum(worker_loops)` (section 5), `worker_loops{state}`, `worker_lease_duration_seconds` |
 | Is work being lost or repeated? | `shared_queue_expired_leases`, `worker_lease_total{outcome}`, `worker_lease_recovered_total`, `worker_lease_renew_total{outcome="lost"|"error"}` |
 | Where would a limit bite? | `host_disk_admission_headroom`, `host_bundles_free_bytes`, `host_sandbox_allocations`, `host_network_leases` against 16384, `host_sandbox_admission_total{result}` |
 | Who is being turned away, in aggregate? | `admission_total{result="RATE_LIMITED"}`, `http_requests_total{status_class="5xx"}` |
@@ -232,33 +288,105 @@ existing P2D harness. The metrics make the comparison repeatable in production-l
 
 These are the inputs for deciding queue limits, per-requester concurrency and admission refusal; none of the decisions is taken here.
 
-## 8. Cost and the collector model
+## 8. Series budget, output size and cost
 
-- **Registry**: all series are created at construction from the catalogue; recording is a synchronous numeric increment or an array bucket increment, `O(1)`,
-  allocation-free on the hot path, no I/O, no promise. The count of series cannot change at run time.
-- **Size** (estimate): the v1 catalogue is on the order of 300-500 series, roughly 20-40 KiB of exposition text; the registry itself is a few KiB of numbers.
-  The test fixes hard caps (600 series, 64 KiB output), so growth is a test failure and not a surprise.
-- **Collector**: one timer (default 15 s) runs the database and host reads. Rules, the same as `ReadinessProbe`: each read has a timeout; at most one run is outstanding;
-  a failed or timed-out read leaves the previous value and raises the age gauge; reads use the existing pool with one connection at a time and a statement timeout;
-  the host reads (`listOwnedAllocations`, `listOwnedLeases`) are a handful of small file reads. The collector is not started when metrics are off.
-- **Scrape**: renders the last values from memory; no database, no file access, no waiting; target well under 1 ms of CPU for the formatter on the sizes above
-  (**estimate**, to be measured in M2).
-- **Event cost**: the existing aggregator already runs for every worker event; the added HTTP instrumentation is one clock read and two increments per request.
-- **Event-loop delay**: `monitorEventLoopDelay` has a small fixed overhead; sampling resolution is configurable and it is read once per collector run.
+### 8.1 Series count (computed, not estimated)
 
-## 9. Failure isolation (product behaviour must not depend on metrics)
+The number of exposed lines is computed from the catalogue by counting **every label combination** and, for every histogram combination, its buckets, the
+`+Inf` bucket, `_sum` and `_count`: `combinations x (finite bounds + 1 + 2)`. Worker histograms use the 15 existing bounds (18 lines per combination); the HTTP
+histogram uses its own 9 bounds (12 lines per combination).
 
-1. Every recording site goes through one wrapper (`safeRecord(() => ...)`, the same idea as `notifyActivity`): a throw is swallowed, nothing is awaited, no value
-   returned to the caller is changed.
-2. Recording never writes to a stream and never schedules work on the request path. The endpoint is pull-based, so there is no stream to back up (the
-   back-pressure and `'error'` lessons apply to the listener only, section 4).
-3. Collectors run off the request path with timeouts; a hung collector costs a stale value, not a stuck request. A collector cannot hold the pool: one connection, statement timeout.
-4. The metrics listener is separate and fails separately: a bind error logs one fixed line and the service continues without metrics (metrics are not a startup
-   condition); the listener has its own `'error'` handling; saturation returns 503 on the metrics port only.
-5. `/healthz` and `/readyz` do not import the metrics module. Readiness stays a boolean answer from the same checks; the metrics only mirror its last result.
-6. The feature flag is read once at start; with it off, no listener, no collector, no timer and no registry allocation beyond the existing worker aggregator.
-7. Instrumentation that wraps existing calls (HTTP `handle`, the control-plane admission, `allocate`) must preserve return values, thrown errors and ordering exactly;
-   the tests compare behaviour with and without it.
+| Area | Series | Of which histogram lines | Introduced by |
+| --- | ---: | ---: | --- |
+| Worker, existing aggregator (25 counters + 7 histogram combinations x 18) | 151 | 126 | M1 |
+| Process scrape counters and `build_info` | 4 | 0 | M2 |
+| API and admission (52 request counters, 11 duration combinations x 12, in-flight, 13 admission results) | 198 | 132 | M3 |
+| Shared PostgreSQL gauges (22), process and readiness gauges (16), collector freshness (36), worker loops (15) | 89 | 0 | M4 |
+| Host resources and maintenance | 34 | 0 | M5 |
+| Job duration (2 x 18), lease recovery, end-to-end latency (3 x 18) | 91 | 90 | M6 |
+| **Total of the full v1 catalogue** | **567** | **348** | |
+| Cumulative after M1 / M2 / M3 / M4 / M5 / M6 | 151 / 155 / 353 / 442 / 476 / 567 | | |
+
+<!-- series-count m1=151 full-v1=567 cap=600 -->
+
+Findings:
+
+- The earlier estimate of "300-500 series" was **too low**: the computed maximum is **567**. Histogram lines are 61% of them (348), which is why the HTTP histogram has
+  its own, smaller bound set and is kept to the 11 routes whose latency matters (`healthz` and `readyz` are counted but not timed).
+- The hard cap of **600 series is kept, not relaxed**. It is a guard against drift, not a capacity figure (a scraper handles series by the million); 567 leaves a margin
+  of 33 (5.8%), deliberately small: adding a series, a label value or a bound must change the catalogue **and** the documented total in the same PR, and a growth of
+  more than 33 forces an explicit decision to raise the cap. The test asserts the exact total (the number above) and `total <= 600`.
+- This is a **maximum**: samples that are unknown (section 8.2) are omitted, so a running process can expose fewer lines but never more.
+
+### 8.2 Output size
+
+With the longest label value of every family, 20-character values and 70-character `HELP` lines (stated assumptions), the worst-case exposition is about **60 KiB**
+(sample lines 51.4 KiB, `HELP`/`TYPE` 8.6 KiB). A cap of 64 KiB would leave about 6% margin, so it is **replaced by 96 KiB**, derived as 1.6 x the worst case, not
+chosen by feel. The renderer enforces it while writing: when the next line would exceed the cap it **stops and reports failure** (`OUTPUT_TOO_LARGE`); it never returns a
+truncated body as a valid exposition. The series cap (600) remains the effective protection against growth; the byte cap is the second guard and a test requires the
+worst-case render of the implemented catalogue to stay under 75% of it. Real sizes are measured in M2.
+
+### 8.3 Cost: hypotheses to be measured, not results
+
+None of the following has been measured; M2 measures all of it and the numbers go into this document.
+
+- Recording is intended to be constant-time arithmetic on preallocated cells with no I/O and no promise. Whether it allocates, and how much, is **not claimed**.
+- The registry's memory is expected to be small (hundreds of numbers plus label tables); the figure is a **measurement to take**, not an estimate to rely on.
+- Rendering about 500 lines is expected to be a small fraction of a millisecond to a few milliseconds; the **time and the allocation of one render** are measured in M2, together
+  with the event-loop delay with and without a scrape every second. A render cache of about 1 s (reuse the last rendered body) is the planned mitigation if a scrape flood is
+  a concern; it is added only if M2 shows a need.
+- The existing worker aggregator already runs for every worker event; the added HTTP instrumentation is two clock reads and a few increments per request, **to be measured** with
+  and without it in M3.
+- Percentiles taken from histograms are bucket estimates (section 5).
+
+### 8.4 Collector model, freshness and unknown values
+
+Collector-sourced series (everything under `peephole_shared_*`, `peephole_host_*`, the process and readiness gauges) obey these rules:
+
+1. **Unknown is not zero.** A gauge has no value until its collector has succeeded once; until then the sample line is **omitted** (the family keeps its `# TYPE`/`# HELP`).
+   A real zero (an empty queue) is exported as `0`. A consumer can therefore tell "no data" from "nothing there". A failed first run never produces a value.
+2. **Freshness is exported per collector** (enumerated: `shared_db`, `host_sandbox`, `host_network`, `process`, `readiness`, `github`):
+   `peephole_collector_last_success_timestamp_seconds{collector}` (wall clock, for humans; omitted until the first success),
+   `peephole_collector_age_seconds{collector}` (monotonic clock, `now - last success`; omitted until the first success),
+   `peephole_collector_runs_total{collector,result}` with `result` `ok`, `error` or `timeout` (a counter: its zeros are real),
+   `peephole_collector_last_run_ok{collector}` (`1`/`0` after the first run, omitted before).
+3. **Stale values are not served as current.** Each collector has an interval (default 15 s). A value older than `4 x interval` (60 s by default) is **omitted**, exactly as if it
+   were unknown, while the age gauge keeps growing and `last_run_ok` shows the failure; between `1 x` and `4 x` the last good value is served and the age says how old it is.
+4. A failed or timed-out run **keeps the previous value** (until rule 3 applies), increments the matching run counter, and never writes zero or a partial result. A collector that reads several
+   facts either commits all of them or none.
+5. **Clocks**: ages are measured with the process's monotonic clock; durations that cross machines (age of the oldest queued job) are computed **by the database in the query**, as the
+   queue wait already is. The wall-clock timestamp exists only for display.
+6. The counters and histograms recorded by events are not collector-sourced; their zero is a real zero from process start.
+
+## 9. Failure isolation (product behaviour must not depend on metrics), and its limits
+
+Rules:
+
+1. **No I/O and no `await` is added to a product path.** A recording site is a synchronous call that does arithmetic on preallocated cells. Where a product function is `async`,
+   the instrumentation uses values that already exist (a timestamp read before and after, a result already in hand) and does not introduce a new suspension point; the tests
+   compare the number of event-loop turns and the order of effects with and without instrumentation.
+2. Every recording site goes through one wrapper (`safeRecord(() => ...)`, the idea of `notifyActivity`): a throw is swallowed, nothing is awaited, and no value, error or ordering
+   seen by the caller changes. A recording failure never changes a response, a job result, a lease, a cleanup or a shutdown.
+3. Recording never writes to a stream and never schedules work on the request path. The endpoint is pull-based, so there is no stream to back up (the back-pressure and
+   `'error'` lessons of `AGENTS.md` apply to the listener only, section 4).
+4. Collectors run off the request path with timeouts; a hung collector costs a stale (then omitted) value, not a stuck request. A collector holds at most one pool connection with a
+   statement timeout.
+5. The metrics listener fails separately: a bind error logs one fixed line and the service continues without metrics (metrics are not a startup condition); saturation returns 503 on the
+   metrics port only; the listener has its own `'error'` and `'clientError'` handling.
+6. `/healthz` and `/readyz` do not import the metrics module. Readiness stays a boolean from the same checks; the metrics only mirror its last result.
+7. With the feature off there is no listener, no collector, no timer and no registry allocation beyond the worker aggregator that already exists.
+8. Instrumentation that wraps existing calls (HTTP `handle`, admission, sandbox `allocate`) preserves return values, thrown errors and ordering exactly.
+
+**Limits that remain, stated plainly.** A separate listener is a separate *socket*, not a separate *process*. It shares the event loop, the heap and the CPU quota of the product process
+(single-process structure is settled). Therefore:
+
+- A CPU-heavy render, a scrape flood or a bug in the metrics code **can** delay the product by occupying the event loop or the memory, even though it cannot change a result by
+  throwing. The mitigations are structural (one scrape at a time, a bounded output, a bounded series set, a short render, optionally a rendered-body cache), not a guarantee of zero impact;
+  M2 measures the event-loop delay with and without scraping and the result is written down, whatever it is.
+- A metrics memory leak would grow the product's heap; the fixed series set and the tests that exercise 1000 scrapes with a flat heap are the guard, again not a proof.
+- Full isolation would need a separate process, which is out of scope for this work.
+- The claim in the code comments and PR text is therefore "recording cannot change a product result", never "cannot delay" or "has no cost" (the `AGENTS.md` rule: such claims need a
+  test that tries to break them, and this one cannot be fully proven in one process).
 
 ## 10. Information exposure rules (enforced by tests, not by convention)
 
@@ -270,60 +398,79 @@ These are the inputs for deciding queue limits, per-requester concurrency and ad
   the output and that the series count does not change.
 - The output is `text/plain`, never HTML; the listener sends no cookies and accepts no input.
 
-## 11. Test strategy and completion criteria
+## 11. Milestones, test strategy and completion conditions
 
-Implementation is split into reviewable milestones; each ends with the checks in section 11.2. None starts before the owner approves this design.
+### 11.1 Milestones (each its own PR; none starts before the previous one is reviewed)
 
-| Milestone | Content | New product surface |
+| Milestone | Content | Series after |
+| --- | --- | ---: |
+| M1 | fixed-series registry (Counter, Gauge, Histogram), the adapter over the existing `workerMetrics` snapshot, the Prometheus text formatter, series and output limits; **pure code, not wired into the product** | 151 |
+| M2 | loopback listener (off by default), configuration validation, production wiring of the existing worker series, scrape counters, `build_info`; **measurement of registry memory, render cost and event-loop effect** | 155 |
+| M3 | HTTP route classification and admission counters (`static` only in v1) | 353 |
+| M4 | collector, shared PostgreSQL gauges (common queue and worker-state series for all three families), process gauges, readiness mirror, collector freshness series | 442 |
+| M5 | host gauges (sandbox disk, leases, free bytes, headroom), maintenance series | 476 |
+| M6 | baselines for the next features: job duration, lease recovery, end-to-end latency (database clock), in-flight duplicates | 567 |
+
+### 11.2 Test layers
+
+- **Unit/portable (every PR)**: registry (series fixed at construction, no dynamic creation, counters monotonic, gauges unknown until set, histograms cumulative with `+Inf == count`,
+  snapshot immutability); formatter conformance (the output parsed back by a strict test parser; `# TYPE`/`# HELP` once per family, escaping, seconds conversion, no `NaN`/`Inf`
+  sample values, deterministic order); the series cap and output cap (an exact fit passes, one byte more fails, and a failure never yields a partial exposition); label mapping
+  functions and the route classifier with a corpus of real and hostile inputs.
+- **Failure isolation (every PR that adds a recording site)**: a recorder, a getter, a clock, a collector that throws or never settles; the wrapped call returns the same value, throws the
+  same error, performs the same effects in the same order, and takes the same number of event-loop turns. `/healthz` and `/readyz` answers are byte-identical with metrics on, off,
+  failing and hung.
+- **Listener (M2)**: loopback-only configuration refusal, `Host` check, methods and paths, one scrape at a time, timeouts, a client that never sends or never reads, many sequential scrapes with
+  a flat heap, a socket `'error'` that does not escape, bind failure leaves the service running.
+- **PostgreSQL (M4, existing CI job)**: collector queries against seeded rows (queued, leased, expired leases, duplicates, expired cache rows): each number correct; a closed connection or a
+  statement timeout keeps the old value, then omits it after `4 x interval`, and never writes zero.
+- **Contract regression**: the existing `/healthz` and `/readyz` tests stay unchanged and green; the readiness harness (R0-R3) is re-run on a real host after M2 with metrics on.
+- **Real host (separate approval, after M2 and M4)**: bound to `127.0.0.1` only (`ss`), unreachable from outside, scrape idle and during a job, measured scrape time, registry memory and
+  event-loop delay with and without metrics, listener closed on shutdown.
+- Tests for "cannot change a result" must try to break the claim, as `AGENTS.md` requires.
+
+### 11.3 Supporting code changes are separate PRs
+
+The following small changes are allowed by the owner but are **not** bundled with recording code. Each is its own PR with its own tests, reviewed and merged before the milestone that uses it,
+and each leaves product behaviour unchanged:
+
+| Support PR | Change | Needed by |
 | --- | --- | --- |
-| M1 | registry + Prometheus formatter over the existing worker snapshot (pure) | none exposed |
-| M2 | loopback listener (default off), config validation, production wiring of the existing worker series, scrape counters | `PEEPHOLE_METRICS`, `PEEPHOLE_METRICS_PORT` |
-| M3 | HTTP route classification and admission counters | instrumentation in `handle()` and the control planes |
-| M4 | collector with the shared PostgreSQL gauges and process gauges, readiness mirror | read-only accessor on `ReadinessProbe`; the collector |
-| M5 | host gauges (sandbox disk, leases, free bytes, headroom), maintenance series, typed disk-refusal error | small read-only accessors; one typed error |
-| M6 | baseline additions: job duration, `recovered`, end-to-end latency from the database clock, duplicate-in-flight gauges | small change in the job store terminal update to return elapsed time |
+| S4 | read-only accessor for the last result of each `ReadinessProbe` check (no new check, no change to the boolean) | M4 |
+| S5a | read-only accessor for the reserved outside bytes of the sandbox disk manager (today the sum is private) | M5 |
+| S5b | a typed error for "insufficient host disk space" in `createAllocation`, so a refusal is not recognised by message text | M5 |
+| S6 | job-store terminal update (`complete`/`fail`) returning the elapsed time computed by the database clock | M6 |
 
-### 11.1 Test layers
-
-- **Unit/portable (every PR)**: registry (fixed series, no dynamic creation, increments, histogram cumulative and `+Inf == count`, immutability of snapshots);
-  formatter conformance (parse the output back with a strict test parser; ordering, `# TYPE`/`# HELP`, escaping, seconds conversion, no NaN/Inf);
-  the series and size caps; label mapping functions with hostile inputs; the route classifier over a corpus of real and hostile paths.
-- **Failure isolation (every PR that adds a recording site)**: a recorder that throws, a getter that throws, a collector that throws or never settles, a clock that
-  throws; assert the wrapped call returns the same value, throws the same error, and finishes in the same number of ticks; assert `/healthz` and `/readyz`
-  answers are byte-identical with metrics on, off, failing and hung.
-- **Listener**: loopback-only configuration refusal, `Host` check, methods and paths, one scrape at a time, timeouts, a client that never sends or never reads, 1000
-  sequential scrapes with flat memory, an `'error'` on the socket does not escape, bind failure leaves the service running.
-- **PostgreSQL (existing CI job)**: the collector queries against seeded rows (queued, leased, expired leases, duplicates, expired cache rows), correctness of each
-  number, behaviour when the connection is closed or a statement times out (value kept, age grows, nothing thrown).
-- **Contract regression**: the existing `/healthz` and `/readyz` tests unchanged and green; the readiness harness is re-run on a real host after M2 to confirm R0-R3 are unchanged with metrics on.
-- **Real host (separate approval, after M2 and after M4)**: the listener is bound to `127.0.0.1` only (`ss`), the port is unreachable from outside, a scrape during an
-  idle server and during a job, scrape time, the memory and event-loop delay with and without metrics, and the cleanup of the listener on shutdown.
-- **No fake coverage**: tests for "cannot throw / cannot delay" must try to break the claim, as `AGENTS.md` requires.
-
-### 11.2 Completion conditions (a milestone is done only when all hold)
+### 11.4 Completion conditions (a milestone is done only when all hold)
 
 1. format, lint, typecheck, `npm test`, build and the PostgreSQL CI job pass on the PR's final commit.
-2. The series catalogue in this document and the registry definition agree (a test compares them), the caps hold, and the hostile-input tests pass.
+2. The implemented catalogue and the documented totals agree (a test checks the M1 total and the cap against the marker in section 8.1), the caps hold, and the hostile-input tests pass.
 3. `/healthz` and `/readyz` behaviour is shown unchanged with the feature on, off, failing and hung.
-4. A review of the PR text and comments: no claim of "cannot delay/throw/leak" without the test that tries to break it.
-5. Documentation: `docs/P3_OBSERVABILITY_INVENTORY.md` and `STATE.md` updated in the same PR; the catalogue table kept as the single source.
-6. Real-host evidence for M2 and M4 as described, kept outside the repository and referenced in `STATE.md`.
+4. A review of PR text and comments: no claim of "cannot delay/throw/leak" without the test that tries to break it, and no performance figure that was not measured.
+5. `docs/P3_OBSERVABILITY_INVENTORY.md` and `STATE.md` are updated in the same PR; this document's catalogue stays the single source.
+6. Real-host evidence for M2 and M4 as above, kept outside the repository and referenced from `STATE.md`.
 
-## 12. Decisions needed from the owner
+## 12. Decisions: settled and still open
 
-1. Prometheus text exposition with an in-house formatter, no new dependency (proposed) versus keeping JSON only.
-2. Which consumer will exist (a self-hosted scraper or agent on the host, or none yet). Nothing here requires one.
-3. Whether v1 covers only `static` previews fully (proposed) or also the full-stack and backend families' event series.
-4. Whether the metrics listener may share the API process (it does today) and the intended shape if API and workers are split later (section 5).
-5. Permission for the small supporting code changes listed in M4-M6: a read-only accessor on `ReadinessProbe`, a read-only accessor for reserved bytes, a typed disk-refusal
-   error, and a job-store terminal update that returns the database-clock elapsed time.
-6. Alerting rules and dashboards are out of scope; if wanted, they are a follow-up after the series exist.
+Settled by the owner (section 0): Prometheus text; own fixed registry and light formatter; no new runtime dependency; no external collector, Grafana or alerting for now; v1 centred on Static Preview
+with common queue and worker-state series for full-stack and backend; the single-process structure stays and splitting it is out of scope; minimal supporting changes are allowed but reviewed
+separately (section 11.3).
+
+Still open (none blocks M1):
+
+1. Whether the render cache of about 1 s is wanted (decided in M2 from the measurement).
+2. Whether the full-stack and backend families get their own event series after v1.
+3. Which consumer, if any, will scrape the loopback listener (a local agent is the natural choice; not decided here).
+4. The bucket bounds above 10 s are coarse; refining them would change the existing aggregator's contract and is not proposed now.
 
 ## 13. Out of scope and risks
 
-- Out of scope: distributed tracing, request/job correlation ids in metrics, log shipping, alert rules, dashboards, remote scraping, any external service.
-- Risk: a shared gauge computed by several processes is misread as summable; mitigated by the `peephole_shared_` and `peephole_host_` prefixes and the documentation.
-- Risk: HTTP instrumentation on the hot path; mitigated by the wrapper, the O(1) recording and the behaviour-equality tests.
-- Risk: the end-to-end latency needs a change in the job store; kept in its own milestone and reviewed separately.
-- Risk: operators expose the metrics port through the proxy; mitigated by loopback-only binding, the `Host` check, the refusal of non-loopback configuration and a real-host check.
-- Not measured: the cost figures above are estimates until M2 measures them.
+- Out of scope: distributed tracing, request/job correlation ids in metrics, log shipping, alert rules, dashboards, remote scraping, any external service, splitting the process.
+- Risk: the listener shares the product process (section 9). Mitigated structurally and measured in M2; not eliminated.
+- Risk: HTTP instrumentation on the hot path. Mitigated by the wrapper, no new suspension points, and the behaviour-equality tests.
+- Risk: the end-to-end latency needs a change in the job store; kept in its own support PR (S6) and milestone (M6).
+- Risk: operators expose the metrics port through the proxy. Mitigated by loopback-only binding, the `Host` check, the refusal of non-loopback configuration and a real-host check; the proxy
+  configuration is not tracked in this repository, so "the proxy does not expose it" is not asserted.
+- Risk: the cap of 600 series is tight (567 used). That is intended: growth must be a visible decision.
+- Not measured: registry memory, render time, event-loop effect (all M2).
+
