@@ -1,6 +1,6 @@
 # STATE.md — where Peephole stands (update in the PR that changes it)
 
-Last verified: 2026-12-31 against `main` = `05d4447` (P4A/P4C real-host runs, see below). Rules: `AGENTS.md`. Verify with
+Last verified: 2026-12-31 against `main` = `48319a3` (#95 merged; P4A/P4C/P4D real-host runs, see below). Rules: `AGENTS.md`. Verify with
 `git log` and the code before trusting this file.
 
 ## Shipped baseline
@@ -10,7 +10,7 @@ Last verified: 2026-12-31 against `main` = `05d4447` (P4A/P4C real-host runs, se
 - Performance work P1-P2D merged: baseline harness, rootfs `cp -a`, atomic bundle retire, worker cache recheck.
 - Observability P3A-1a/1b/1c merged (#81, #82+#83): structured worker log module, wired into the worker,
   lease lifecycle events, clock/sink failure safe. P3B-1 (#84) and P3A-1d (#86: production sink, `queueWaitMs`) merged. Inventory: `docs/P3_OBSERVABILITY_INVENTORY.md`.
-- Merged after #91: #92 (`install-runsc.sh`: no `| head -n 1` under `pipefail`, SIGPIPE defect reproduced and fixed) and #93 (deterministic fake-timer tests for the `stop()` grace period; product code was correct).
+- Merged after #91: #92 (`install-runsc.sh`: no `| head -n 1` under `pipefail`, SIGPIPE defect reproduced and fixed), #93 (deterministic fake-timer tests for the `stop()` grace period; product code was correct), #94 (P4A/P4C results, M11 host requirements, script safety rules) and #95 (`tests/realServerReadiness.test.ts`: opt-in real production server `/healthz` and `/readyz` harness R0-R3 with portable verdict tests; merge commit `48319a3`, validated on the exact commit `4306169`).
 
 ## In flight
 
@@ -18,14 +18,14 @@ Last verified: 2026-12-31 against `main` = `05d4447` (P4A/P4C real-host runs, se
 
 ## Remaining work, in suggested order
 
-| #   | Item                   | Scope today                                                                                                                                                                                                                                                                                                                                                                                                                                                                          | Risk       |
-| --- | ---------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ---------- |
-| 1   | P3A-1d                 | Merged (#86). Follow-up: no metrics endpoint yet (snapshot only logged at shutdown).                                                                                                                                                                                                                                                                                                                                                                                                 | done       |
-| 2   | Cache lifecycle        | Merged (#87): bounded purge of expired cache rows. Capacity limits and job/quota row purging are not covered.                                                                                                                                                                                                                                                                                                                                                                        | done       |
-| 3   | Reclamation gaps       | Merged (#89): retired (`.peephole-destroying-*`) bundles are retried every maintenance tick, removal outside the allocation lock. Real gVisor sandbox and golden-path suites passed with no residue. P4A/P4C: no residue after any suite. Still open: the runsc `null-netns` mount outlives all containers (one per state root, harmless, F-4; not observed in P4C where state roots were test-owned); network and user-env reapers under injected failures on a real host.          | low-medium |
-| 4   | Readiness endpoint     | Merged (#90 design, #91): `/readyz` is `{ready}` only and combines database, sandbox-disk admission headroom, per-family worker heartbeat (lease renewal), maintenance liveness and shutdown; reasons are logged as fixed check names. Not covered: runsc probes, metrics endpoint, live proxy behaviour on 503 (unconfirmed). Not yet exercised against the real production `server.ts` on a real host (P4A/P4C did not touch `/readyz`); the design for that run is the next step. | low-medium |
-| 5   | P2D Stage 2            | Shared in-flight build execution; designed only (`docs/P2D_*`). Large, security-relevant. Do not start before 1-3.                                                                                                                                                                                                                                                                                                                                                                   | high       |
-| 6   | Host/verification debt | Re-run done at `05d4447` (P4C): M11, M12 and the combined harness all PASS (see Host and environment). Open: F-2..F-8 below, real-host Readiness, failure-injected reapers, production kernel.                                                                                                                                                                                                                                                                                       | n/a        |
+| #   | Item                   | Scope today                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               | Risk       |
+| --- | ---------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------- |
+| 1   | P3A-1d                 | Merged (#86). Follow-up: no metrics endpoint yet (snapshot only logged at shutdown).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      | done       |
+| 2   | Cache lifecycle        | Merged (#87): bounded purge of expired cache rows. Capacity limits and job/quota row purging are not covered.                                                                                                                                                                                                                                                                                                                                                                                                                                                             | done       |
+| 3   | Reclamation gaps       | Merged (#89): retired (`.peephole-destroying-*`) bundles are retried every maintenance tick, removal outside the allocation lock. Real gVisor sandbox and golden-path suites passed with no residue. P4A/P4C: no residue after any suite. Still open: the runsc `null-netns` mount outlives all containers (one per state root, harmless, F-4; not observed in P4C where state roots were test-owned); network and user-env reapers under injected failures on a real host.                                                                                               | low-medium |
+| 4   | Readiness endpoint     | Merged (#90 design, #91): `/readyz` is `{ready}` only and combines database, sandbox-disk admission headroom, per-family worker heartbeat (lease renewal), maintenance liveness and shutdown; reasons are logged as fixed check names. **Verified once on a real host (P4D, 2026-12-31, harness #95 at `4306169`): R0-R3 PASS** (details under Host and environment). Not covered: runsc probes, a metrics endpoint, live proxy behaviour on 503 (unconfirmed), the drain window with a held lease (R4), the busy-lease soak (R5), database outage, real disk exhaustion. | low-medium |
+| 5   | P2D Stage 2            | Shared in-flight build execution; designed only (`docs/P2D_*`). Large, security-relevant. Do not start before 1-3.                                                                                                                                                                                                                                                                                                                                                                                                                                                        | high       |
+| 6   | Host/verification debt | Re-run done at `05d4447` (P4C): M11, M12 and the combined harness all PASS (see Host and environment). Real-host Readiness R0-R3 done at P4D (row 4). Open: F-2..F-8 below, failure-injected reapers, production kernel, R4/R5.                                                                                                                                                                                                                                                                                                                                           | n/a        |
 
 ## Host and environment (checked 2026-12-31)
 
@@ -33,7 +33,7 @@ Last verified: 2026-12-31 against `main` = `05d4447` (P4A/P4C real-host runs, se
   SHA-512-verified runsc release-20261228.0 under `~/peephole-lab/p0c2a/extract` (used without installing), a disposable
   Postgres 18 cluster `pgtest` (127.0.0.1:5434, normally stopped). Nothing is installed system-wide.
 - Real-host results. Evidence is kept outside the repository, on the Windows host under `C:\dev\evidence\peephole\` (from WSL:
-  `/mnt/c/dev/evidence/peephole/`): `P4A-REGRESSION`, `P4B-INSTALLRUNSC`, `P4C-REGRESSION`, `P4D-READINESS-DESIGN`; earlier phases `P0-*` to `P3C`:
+  `/mnt/c/dev/evidence/peephole/`): `P4A-REGRESSION`, `P4B-INSTALLRUNSC`, `P4C-REGRESSION`, `P4D-READINESS-DESIGN`, `P4D-READINESS`; earlier phases `P0-*` to `P3C`:
   - P4A at `61296d6`: `test:postgres` 45/45, real gVisor `realGvisorSandbox` 15/15 and `realGvisorGoldenPath` 1/1, no residue.
   - P4A rerun at `05d4447` (Linux, guard applied): `npm ci` + `npm test` 3535 passed, 0 failed.
   - P4C at `05d4447` (dedicated parent, new rootfs, dedicated PostgreSQL 18, one suite at a time):
@@ -42,6 +42,26 @@ Last verified: 2026-12-31 against `main` = `05d4447` (P4A/P4C real-host runs, se
     materials, config, query, secret, stop, reclamation), `resourcesPreserved:false`. Test-owned resources left after every suite: 0.
     The combined `query` stage is a harness PASS of the pinned backend's `/api/db-check`; no separate SQL/HTTP exchange is stored.
   - Earlier combined passes (before P2, `98cab83` + #74): P0-C2F `f4`/`f5`, #74 body (2 runs).
+  - P4D (real production `server.ts` under the opt-in harness `tests/realServerReadiness.test.ts`, merged as #95; validated on its
+    final commit `4306169ba8cd827fbdaa9dcc6f3cb87535035729`, evidence `P4D-READINESS\attempt3-netfilter-init`). Three attempts, the
+    first two blocked by the environment before any scenario ran (no verdict, no evidence line):
+    1. attempt 1 (`P4D-READINESS`, files directly in that folder): the harness runs as root and ran `git rev-parse HEAD` in a clone
+       owned by an unprivileged user, so git refused ("dubious ownership"); two ways around it were not used.
+    2. attempt 2 (`P4D-READINESS\attempt2-root-clone`): with a root-owned clone the existing resource audit stopped the preflight with
+       `RESOURCE_AUDIT_RULES_EMPTY`: it needs `COMMIT` in `iptables-save` and `ip6tables-save`, and a freshly booted WSL (nf_tables
+       backend) has no table yet.
+    3. attempt 3: after the owner-approved minimal netfilter initialisation (one uniquely named temporary user chain per family,
+       created and deleted by name; 0 rules, default policies ACCEPT, backend and modules unchanged, the audit itself unmodified) the
+       harness ran once and all scenarios passed: R0 PASS (`/healthz` exactly `200 {"ok":true}`), R1 PASS (30 samples of exactly
+       `200 {"ready":true}`, one `ready` log line, no flapping; 3 warm-up attempts), R3 PASS (the shutting-down readiness line
+       precedes `received SIGTERM`, no request started after it was answered ready, clean exit, residue 0; **HTTP 503 during the drain
+       NOT_OBSERVED**), R2 PASS (OBSERVATION, CLEANUP and FINAL: 10 samples of exactly `503 {"ready":false}` with only `disk` in the log;
+       exit code 0; residue 0). **No real disk was filled**: only the child process's `PEEPHOLE_HOST_DISK_RESERVE_BYTES` was changed.
+       Limits: one real-host run; the evidence is harness verdicts with fixed codes and counters, **the raw HTTP exchanges and the
+       server's log lines are not stored**.
+  - Test-owned resources left by P4D: 0 (parent, rootfs, database and role, credential file, pgtest, keepalive all recovered).
+    **Structural change left on purpose**: empty IPv4 and IPv6 `filter` tables (INPUT/FORWARD/OUTPUT ACCEPT, no rule); they are not a
+    test-owned resource, are removed only by a WSL restart, and nothing was flushed or unloaded.
 - Test-owned resources remaining after the real runs: **0** (no runsc process, loop device, veth/netns, iptables rule, test mount,
   tenant database or role, run directory or credential file; checked after every suite, before any manual action).
 - Host state that is **not** a test-owned resource and not a failure (kernel or runtime structure, gone after a WSL restart or
@@ -59,7 +79,10 @@ Last verified: 2026-12-31 against `main` = `05d4447` (P4A/P4C real-host runs, se
   this cause is by consistency, not proof.
 - `backendRuntimeProcess` stop grace test: fixed in #93 (test measured a real 20 ms timer against `Date.now()`).
 - `subnetAllocator` "never hands out an already-leased slot concurrently" (CI 2026-12-29: "lock must contain exactly one owner marker"): not investigated.
-- `m12TestHostLifecycle` "rejects bad attestation" (CI #91, 2026-12-31: "ancestry of process ... could not be inspected"): not investigated.
+- `m12TestHostLifecycle` "ancestry of process ... could not be inspected; refusing to continue" (2 CI occurrences on 2026-12-31: #91 in
+  "rejects bad attestation", and the `main` run of `1e1f4d7` in "Finding 1"): not investigated, each passed or was environmental on rerun.
+- Harness improvement candidates (recorded only, nothing changed): evidence/INCONCLUSIVE line when the readiness harness preflight fails
+  (git or `RESOURCE_AUDIT_*`); record in R1 what the warm-up attempts returned and in R3 the HTTP outcome of requests after the shutdown line.
 - Latent: `curl ... | awk '{print $1; exit}'` (remote checksum) in `install-runsc.sh` has the same pipe shape as the #92 defect; network path only, untested.
 - Leftover: after a prompt `stop()` the `sleep(stopGraceMs)` timer stays armed until it fires (harmless).
 
