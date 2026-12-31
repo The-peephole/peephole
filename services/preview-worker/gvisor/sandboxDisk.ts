@@ -143,6 +143,45 @@ export interface LoopbackSandboxDiskManagerOptions {
   removeDirectory?: (candidate: string) => Promise<void>
 }
 
+/**
+ * The admission rule refused a sandbox because the host filesystem does not
+ * have the space it requires (hard limit + host reserve + outside bytes +
+ * bytes already reserved). A typed error so that callers and metrics tell this
+ * refusal from any other allocation failure without reading message text.
+ * The message is the one it always had, and `name` stays "Error" so logs and
+ * `String(error)` are unchanged.
+ */
+export class InsufficientHostDiskSpaceError extends Error {
+  constructor(
+    readonly availableBytes: number,
+    readonly requiredBytes: number,
+  ) {
+    super(
+      `Insufficient host disk space for a sandbox: ${String(availableBytes)} bytes available, ${String(requiredBytes)} required.`,
+    )
+  }
+}
+
+/**
+ * True when `error` is, or was aggregated together with, an
+ * InsufficientHostDiskSpaceError (createAllocation wraps the original error in
+ * an AggregateError when removing the half-made bundle also fails). A plain
+ * Error that merely says "no space" (a tool's ENOSPC, say) is not one: that is
+ * a failed allocation, not an admission refusal.
+ */
+export function isInsufficientHostDiskSpace(
+  error: unknown,
+  depth = 0,
+): boolean {
+  if (error instanceof InsufficientHostDiskSpaceError) return true
+  if (depth >= 3) return false
+  if (error instanceof AggregateError)
+    return error.errors.some((inner) =>
+      isInsufficientHostDiskSpace(inner, depth + 1),
+    )
+  return false
+}
+
 export interface FilesystemCapacity {
   bavail: number
   bsize: number
@@ -1251,9 +1290,7 @@ async function assertFreeSpace(
   const filesystem = await getFilesystem(candidate)
   const availableBytes = filesystem.bavail * filesystem.bsize
   if (availableBytes < requiredBytes) {
-    throw new Error(
-      `Insufficient host disk space for a sandbox: ${String(availableBytes)} bytes available, ${String(requiredBytes)} required.`,
-    )
+    throw new InsufficientHostDiskSpaceError(availableBytes, requiredBytes)
   }
 }
 
