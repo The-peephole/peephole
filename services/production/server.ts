@@ -22,6 +22,8 @@ import { NetworkLeaseManager } from "../preview-worker/gvisor/subnetAllocator"
 import { PreviewWorkerLoop } from "../preview-worker/workerLoop"
 import { expectedJobOutsideBytes } from "../preview-worker/gvisor/gvisorSandboxProvisioner"
 import { composeWorkerObservability } from "./workerObservability"
+import { composeMetricsRuntime } from "../observability/metricsRuntime"
+import { readPackageVersion } from "../observability/packageVersion"
 import { runArtifactCachePurge } from "../preview-api/postgres/artifactCache"
 import { WorkerLoopActivityTracker } from "../shared/workerActivity"
 import {
@@ -451,6 +453,22 @@ async function main(): Promise<void> {
     `[peephole] TLS ask listening on http://${tlsAskAddress.host}:${String(tlsAskAddress.port)}/check (loopback only)`,
   )
 
+  // Metrics endpoint (docs/METRICS_DESIGN.md, M2): off unless PEEPHOLE_METRICS=1,
+  // loopback only, never a condition of this server starting or stopping:
+  // composeMetricsRuntime, start() and stop() do not throw.
+  const metrics = composeMetricsRuntime({
+    env: process.env,
+    otherPorts: [
+      apiConfig.port,
+      productionConfig.artifactPort,
+      productionConfig.artifactTlsAskPort,
+    ],
+    workerMetrics: workerObservability.metrics,
+    version: readPackageVersion(),
+    log: (line) => console.log(line),
+  })
+  await metrics.start()
+
   let shuttingDown = false
   const shutdown = async (signal: string): Promise<void> => {
     if (shuttingDown) return
@@ -465,6 +483,7 @@ async function main(): Promise<void> {
     staticWorkerController.abort()
     await workerLoopsDone.catch(() => undefined)
     workerObservability.logSnapshot()
+    await metrics.stop()
     await maintenanceRunning
     await api.stop()
     await routing.tlsAskServer.close()

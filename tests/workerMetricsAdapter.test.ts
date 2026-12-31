@@ -4,6 +4,7 @@ import { describe, expect, it } from "vitest"
 import {
   WORKER_METRIC_DEFINITIONS,
   WORKER_DURATION_BUCKETS_SECONDS,
+  selfMetricDefinitions,
 } from "../services/observability/metricsCatalogue"
 import {
   MAX_OUTPUT_BYTES,
@@ -100,11 +101,21 @@ describe("catalogue", () => {
   it("has the documented number of series and respects the cap", () => {
     const doc = readFileSync("docs/METRICS_DESIGN.md", "utf8")
     const marker =
-      /<!-- series-count m1=(\d+) full-v1=(\d+) cap=(\d+) -->/.exec(doc)
+      /<!-- series-count m1=(\d+) m2=(\d+) full-v1=(\d+) cap=(\d+) -->/.exec(
+        doc,
+      )
     expect(marker).not.toBeNull()
-    const [, m1, full, cap] = (marker ?? []).map(Number)
+    const [, m1, m2, full, cap] = (marker ?? []).map(Number)
     expect(computeSeriesCount(WORKER_METRIC_DEFINITIONS)).toBe(151)
     expect(computeSeriesCount(WORKER_METRIC_DEFINITIONS)).toBe(m1)
+    // M2 adds the module's own four series (three counters and build_info)
+    expect(
+      computeSeriesCount([
+        ...selfMetricDefinitions("0.3.1"),
+        ...WORKER_METRIC_DEFINITIONS,
+      ]),
+    ).toBe(155)
+    expect(m2).toBe(155)
     expect(cap).toBe(MAX_SERIES)
     expect(full).toBeLessThanOrEqual(MAX_SERIES)
     expect(full).toBeGreaterThanOrEqual(m1 as number)

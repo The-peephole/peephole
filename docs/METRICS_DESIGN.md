@@ -95,6 +95,18 @@ cumulatively with `le`, `_sum`, `_count`, using the existing 15 bounds (0.005 s 
   loopback-only is the default. Aggregate numbers about requesters (for example "most active jobs of one requester") are single integers without identity.
 - `peephole_build_info{version}` carries the package version only (one series); no commit, path or host name.
 
+### 4.1 Configuration (M2, implemented)
+
+| Variable | Meaning |
+| --- | --- |
+| `PEEPHOLE_METRICS` | Only the exact value `1` turns the endpoint on. Unset, empty or `0` is silently off. Any other value (`true`, ` 1`, `01`) is off **and** logs `[peephole] metrics disabled (reason=FLAG_INVALID)`. |
+| `PEEPHOLE_METRICS_PORT` | Required when on. Decimal digits only, 1024-65535, and different from the API, artifact-host and TLS-ask ports. Otherwise metrics stay off and one line names the reason (`PORT_MISSING`, `PORT_INVALID`, `PORT_CONFLICT`); the offending value is never printed. |
+| host | **Not configurable.** The listener is always bound to `127.0.0.1`; no variable, option or argument can change it, and `PEEPHOLE_METRICS_HOST` is not read anywhere (a test scans the sources for any read of a host setting). |
+
+The listener answers only `GET /metrics` (exact path, no query), requires `Host` to be `127.0.0.1:<port>` or `localhost:<port>` (else 421), refuses a request with a body (400), serves one scrape at a time (a second gets 503 with `Retry-After: 1`), allows 16 connections, 4 KiB of headers, 5 s for headers, request and response, and sends `Connection: close`. A render that fails or exceeds the byte limit is answered **500 with a fixed text**, never a 200 with a partial body.
+
+Fixed log lines (no environment value, path or error message ever appears in them): `metrics disabled (reason=...)`, `metrics listening on http://127.0.0.1:<port>/metrics (loopback only)`, `metrics listener not started (code=<errno>)`, `metrics listener error (code=<errno>)` (at most once per process).
+
 ## 5. Process model and aggregation semantics
 
 Today one Node process runs the API, all worker loops, maintenance, the artifact host and the TLS-ask server. That stays (settled). The P2D documents still describe
@@ -307,7 +319,7 @@ histogram uses its own 9 bounds (12 lines per combination).
 | **Total of the full v1 catalogue** | **567** | **348** | |
 | Cumulative after M1 / M2 / M3 / M4 / M5 / M6 | 151 / 155 / 353 / 442 / 476 / 567 | | |
 
-<!-- series-count m1=151 full-v1=567 cap=600 -->
+<!-- series-count m1=151 m2=155 full-v1=567 cap=600 -->
 
 Findings:
 
@@ -388,6 +400,25 @@ Rules:
 - The claim in the code comments and PR text is therefore "recording cannot change a product result", never "cannot delay" or "has no cost" (the `AGENTS.md` rule: such claims need a
   test that tries to break them, and this one cannot be fully proven in one process).
 
+### 9.1 Failure-isolation verdict for M2 (what happens to the product, and the test that shows it)
+
+`composeMetricsRuntime`, `start()` and `stop()` never throw and never reject; the production server calls them without a surrounding `try`, so this table is the whole contract.
+
+| Situation | Effect on server start-up and operation | Effect on shutdown | Shown by |
+| --- | --- | --- | --- |
+| feature off (default) | nothing is created: no listener, no timer, no registry | none | `metricsRuntime.test.ts` "off by default" (a counting server factory, `vi.getTimerCount()`, a refused connection) |
+| bad flag, missing or invalid port, port equal to another listener | metrics stay off; one fixed log line; start-up continues | none | `metricsRuntime.test.ts` "a bad configuration", `metricsConfig.test.ts` |
+| port already in use or any listen error | metrics stay off; one fixed log line with the errno; start-up continues | `stop()` resolves | `metricsRuntime.test.ts` "a port that is already taken" |
+| hostile or throwing environment, throwing logger | metrics off, start-up continues | none | `metricsRuntime.test.ts` |
+| render fails, throws, or exceeds the byte limit | that scrape gets 500 with a fixed body; the next scrape recovers; the failure is counted; API and workers are untouched | none | `metricsServer.test.ts` "render failures", `metricsRuntime.test.ts` "failures stay inside" |
+| worker snapshot is garbage | the affected families are unknown (declared, no samples); the scrape is still a complete 200 | none | `metricsRuntime.test.ts` |
+| listener `'error'` while running | one fixed log line, the product continues | none | `metricsServer.test.ts`, `metricsRuntime.test.ts` |
+| stalled, slow, oversized or many clients | cut off by timeouts and limits; other scrapes and the product are not affected | `stop()` is bounded (about 2 s) and closes held connections | `metricsServer.test.ts` |
+| `/healthz`, `/readyz` | byte-identical answers with metrics off, on, failing and with a held connection; `/metrics` on the API port is 404 | none | `metricsRuntime.test.ts` "do not change" |
+| shutdown | the listener is closed right after the final worker snapshot and before the API stops; the port is free again; `stop()` is idempotent | bounded, never throws | `metricsRuntime.test.ts`, `productionMetricsWiring.test.ts` |
+
+Not isolated, as section 9 says: the listener shares the event loop, heap and CPU of the product process (measured in `docs/METRICS_M2_MEASUREMENTS.md`).
+
 ## 10. Information exposure rules (enforced by tests, not by convention)
 
 - A metric name and a label name are literals in the catalogue. A label **value** is produced only by a function that maps its input into a closed set and
@@ -454,6 +485,23 @@ and each leaves product behaviour unchanged:
 4. A review of PR text and comments: no claim of "cannot delay/throw/leak" without the test that tries to break it, and no performance figure that was not measured.
 5. `docs/P3_OBSERVABILITY_INVENTORY.md` and `STATE.md` are updated in the same PR; this document's catalogue stays the single source.
 6. Real-host evidence for M2 and M4 as above, kept outside the repository and referenced from `STATE.md`.
+
+### 11.5 M2 real-host verification plan (not run; needs the owner's approval)
+
+Purpose: confirm on a real Linux host what the portable tests cannot: the listener next to the real production server, real loopback and interface behaviour, and the cost with real workers. Nothing here needs AWS, a hosted service, a deployment or a system-wide install.
+
+**Approval needed (minimum):** the same host setup as the P4D readiness run (an isolated root-owned clone at the exact commit, a test parent and rootfs, the existing `pgtest` with a dedicated empty database and a login-only role, the verified `runsc` not installed system-wide, temporary `net.ipv4.ip_forward=1`, and the owner-approved empty netfilter tables if the host was just booted); the real server child started by `tests/realServerReadiness.test.ts`; `PEEPHOLE_METRICS=1` and a free port in the child environment only. No change to `.wslconfig`, packages, hosts or firewall rules.
+
+**Steps (one run, no retry, host snapshot before and after):**
+
+1. Re-run R0-R3 with the metrics endpoint **off** (the unchanged contract) and with it **on**: every scenario must give the same verdict and the same evidence codes. A difference is a FAIL of M2, not a flake to retry.
+2. With the server running and metrics on: `ss -ltnp` shows exactly one new listener, on `127.0.0.1:<port>` and nothing on `0.0.0.0`/`::`; a connection to the host's other interface addresses on that port is refused; `GET /metrics` from the host answers 200 with the strict parser accepting it; `Host` other than the loopback name gets 421.
+3. Scrape idle, then during the R2 phase and during shutdown: no 5xx except the documented busy 503; `peephole_metrics_scrapes_total` rises by the number of scrapes; the `peephole_worker_*` families are present and unknown-free.
+4. Failure injection that is safe on a real host: start a second server with `PEEPHOLE_METRICS_PORT` equal to a port in use and check that it starts, serves `/healthz` and `/readyz` and logs the fixed line; start with `PEEPHOLE_METRICS=true` and check the fixed `FLAG_INVALID` line.
+5. SIGTERM: the listener is gone and the port reusable after exit; the exit code stays 0; residue counters stay 0 (the R3 contract).
+6. Cost with real workers: the same ON/OFF comparison as the portable one, with the real server and a sampled event-loop delay; recorded next to the portable numbers. Real-host-only quantities: scrape cost while jobs run, behaviour under the real worker event rate, and RSS of the real process.
+
+**Stop criteria:** any non-loopback listener, any 200 with an incomplete exposition, any change of an R0-R3 verdict, any residue, any unexpected process. Evidence is kept outside the repository (folder, `RESULTS.md`, raw logs, `SHA256SUMS.txt`), and no secret, connection string or path is stored.
 
 ## 12. Decisions: settled and still open
 
