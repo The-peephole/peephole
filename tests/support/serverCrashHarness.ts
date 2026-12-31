@@ -146,6 +146,8 @@ export interface OwnedServer {
   exited: Promise<{ code: number | null; signal: NodeJS.Signals | null }>
   /** Bounded, in-memory only; never written to evidence or logs. */
   stdoutLines: string[]
+  /** Arrival time (epoch ms) of each stdout line, parallel to stdoutLines; same bound. */
+  stdoutAtMs?: number[]
   /** Only when the spawn asked for it: stderr lines with every secret and credential URL redacted. */
   stderrLines?: string[]
 }
@@ -314,14 +316,17 @@ export async function spawnOwnedServer(input: {
     child.once("exit", (code, signal) => resolve({ code, signal })),
   )
   const stdoutLines: string[] = []
+  const stdoutAtMs: number[] = []
   let partial = ""
   child.stdout?.on("data", (chunk: Buffer) => {
     const text = partial + chunk.toString()
     const lines = text.split("\n")
     partial = lines.pop() ?? ""
     for (const line of lines)
-      if (stdoutLines.length < (input.maxStdoutLines ?? MAX_STDOUT_LINES))
+      if (stdoutLines.length < (input.maxStdoutLines ?? MAX_STDOUT_LINES)) {
         stdoutLines.push(line)
+        stdoutAtMs.push(Date.now())
+      }
   })
   // stderr is drained; it is kept only when asked for, and then only redacted and bounded.
   const stderrLines: string[] | undefined = input.captureStderr ? [] : undefined
@@ -364,6 +369,7 @@ export async function spawnOwnedServer(input: {
         identity,
         exited,
         stdoutLines,
+        stdoutAtMs,
         ...(stderrLines ? { stderrLines } : {}),
       },
     }

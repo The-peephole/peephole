@@ -43,11 +43,30 @@ import {
   waitTerminal,
 } from "./support/p5RealHarness"
 import { prepareRealRun, sleep, type RealRun } from "./support/p5RealRun"
+import {
+  buildsOverlap,
+  correspondence,
+  overlapMs,
+  planFor,
+  resolvePilotMode,
+  timelineOf,
+  type PilotMode,
+  type StampedLogLine,
+} from "./support/p5Pilot"
 import { realServerCrashEnabled } from "./support/serverCrashHarness"
 
 const ENABLED =
   realServerCrashEnabled(process.env) && process.env.PEEPHOLE_P5_PILOT === "1"
-const MODE = process.env.PEEPHOLE_P5_PILOT_MODE ?? "pilot"
+/** An unknown mode never runs anything: the error is raised before a server, a database or a directory exists. */
+const MODE_RESOLUTION: { mode: PilotMode } | { error: string } = (() => {
+  try {
+    return { mode: resolvePilotMode(process.env.PEEPHOLE_P5_PILOT_MODE) }
+  } catch (error) {
+    return { error: (error as Error).message }
+  }
+})()
+const MODE: PilotMode =
+  "mode" in MODE_RESOLUTION ? MODE_RESOLUTION.mode : "w2-start"
 const RUN_TAG = String(Date.now())
 const POLL_MS = 100
 const COLLECTOR_INTERVAL_MS = 15_000
@@ -55,106 +74,7 @@ const MAINTENANCE_MS = 30_000
 const SCENARIO_TIMEOUT_MS = 600_000
 const NATURAL_OBSERVATION_SECONDS = 75
 
-interface Scenario {
-  readonly name: string
-  readonly requests: number
-  /** Number of distinct cache keys the requests are spread over (1 = all identical). */
-  readonly keys: number
-  readonly keyGroup: string
-  readonly cache: "cold" | "warm"
-}
-interface Stage {
-  readonly workers: number
-  readonly scenarios: readonly Scenario[]
-}
-
-const FULL_PLAN: readonly Stage[] = [
-  {
-    workers: 1,
-    scenarios: [
-      {
-        name: "same-R1-cold",
-        requests: 1,
-        keys: 1,
-        keyGroup: "w1-a",
-        cache: "cold",
-      },
-      {
-        name: "same-R1-warm",
-        requests: 1,
-        keys: 1,
-        keyGroup: "w1-a",
-        cache: "warm",
-      },
-      {
-        name: "same-R2-cold",
-        requests: 2,
-        keys: 1,
-        keyGroup: "w1-b",
-        cache: "cold",
-      },
-      {
-        name: "same-R6-cold",
-        requests: 6,
-        keys: 1,
-        keyGroup: "w1-c",
-        cache: "cold",
-      },
-      {
-        name: "diff-R2-cold",
-        requests: 2,
-        keys: 2,
-        keyGroup: "w1-d",
-        cache: "cold",
-      },
-    ],
-  },
-  {
-    workers: 2,
-    scenarios: [
-      {
-        name: "same-R2-cold",
-        requests: 2,
-        keys: 1,
-        keyGroup: "w2-b",
-        cache: "cold",
-      },
-      {
-        name: "same-R6-cold",
-        requests: 6,
-        keys: 1,
-        keyGroup: "w2-c",
-        cache: "cold",
-      },
-      {
-        name: "diff-R2-cold",
-        requests: 2,
-        keys: 2,
-        keyGroup: "w2-d",
-        cache: "cold",
-      },
-    ],
-  },
-]
-const PLAN: readonly Stage[] =
-  MODE === "diag-r2"
-    ? [
-        {
-          workers: 1,
-          scenarios: [
-            {
-              name: "same-R2-cold",
-              requests: 2,
-              keys: 1,
-              keyGroup: "w1-b",
-              cache: "cold",
-            },
-          ],
-        },
-      ]
-    : MODE === "w2-start"
-      ? [{ workers: 2, scenarios: [] }]
-      : FULL_PLAN
+const PLAN = planFor(MODE)
 
 class StopRun extends Error {}
 
@@ -173,6 +93,7 @@ describe.skipIf(!ENABLED)(
     it(
       `mode ${MODE}`,
       async () => {
+        if ("error" in MODE_RESOLUTION) throw new Error(MODE_RESOLUTION.error)
         const ev = new EvidenceLog((t) => process.stdout.write(t))
         run = await prepareRealRun(process.env)
         const r = run
@@ -310,11 +231,23 @@ describe.skipIf(!ENABLED)(
               current: number | null,
               value: number | undefined,
             ) => (value === undefined ? current : Math.max(current ?? 0, value))
+            const maintenanceTimeline: Array<{ atMs: number; okRuns: number }> =
+              []
+            let lastMaintenance: number | undefined
             const sampler = (async () => {
               while (sampling) {
                 const text = await scrape(port)
                 if (text === null) scrapeFailures += 1
                 else {
+                  const runs = seriesValue(
+                    text,
+                    "peephole_maintenance_runs_total",
+                    { task: "container", result: "ok" },
+                  )
+                  if (runs !== undefined && runs !== lastMaintenance) {
+                    maintenanceTimeline.push({ atMs: Date.now(), okRuns: runs })
+                    lastMaintenance = runs
+                  }
                   maxDupJobs = maxOf(
                     maxDupJobs,
                     seriesValue(
@@ -356,7 +289,12 @@ describe.skipIf(!ENABLED)(
 
             // every request is sent back to back with its OWN idempotency key and job id (a store-level insert, no HTTP)
             const t0 = performance.now()
-            const seeded: Array<{ jobId: string; sentAt: number }> = []
+            const t0Epoch = Date.now()
+            const seeded: Array<{
+              jobId: string
+              sentAt: number
+              sentEpochMs: number
+            }> = []
             for (let i = 0; i < scenario.requests; i += 1) {
               const keyIndex = i % scenario.keys
               const sent = performance.now()
@@ -372,7 +310,11 @@ describe.skipIf(!ENABLED)(
                 },
                 () => crypto.randomUUID(),
               )
-              seeded.push({ jobId: result.jobId, sentAt: sent })
+              seeded.push({
+                jobId: result.jobId,
+                sentAt: sent,
+                sentEpochMs: Date.now(),
+              })
               if (!result.created) {
                 sampling = false
                 await sampler
@@ -408,6 +350,59 @@ describe.skipIf(!ENABLED)(
             const ids = new Set(seeded.map((s) => s.jobId))
             const mine = log.filter(
               (l) => l.correlationId !== undefined && ids.has(l.correlationId),
+            )
+            const stampedAll = server.stdoutLines
+              .slice(logBefore)
+              .map((line, i) => ({
+                line,
+                at: (server.stdoutAtMs ?? [])[logBefore + i],
+              }))
+            const stamped: StampedLogLine[] = []
+            for (const entry of stampedAll) {
+              const parsed = parseWorkerLog([entry.line])[0]
+              if (parsed && entry.at !== undefined)
+                stamped.push({ ...parsed, atMs: entry.at })
+            }
+            const timelines = seeded.map((job) =>
+              timelineOf(job.jobId, stamped),
+            )
+            const match = correspondence(timelines)
+            const overlap = buildsOverlap(timelines)
+            const rel = (value: number | null) =>
+              value === null ? null : value - t0Epoch
+            process.stdout.write(
+              `[p5-pilot-jobs] ${JSON.stringify({
+                scenario: label,
+                maintenanceOkRunsAtMs: maintenanceTimeline.map((m) => ({
+                  tMs: rel(m.atMs),
+                  okRuns: m.okRuns,
+                })),
+                jobs: seeded.map((job, i) => {
+                  const t = timelines[i]
+                  const w = waited[i]
+                  return {
+                    job: job.jobId.slice(0, 8),
+                    submittedAtMs: rel(job.sentEpochMs),
+                    startedMs: rel(t?.startedAtMs ?? null),
+                    cacheResult: t?.cacheResult ?? null,
+                    allocatedMs: rel(t?.allocatedAtMs ?? null),
+                    buildStartMs: rel(t?.buildStartMs ?? null),
+                    buildEndMs: rel(t?.buildEndMs ?? null),
+                    buildOutcome: t?.buildOutcome ?? null,
+                    completedMs: rel(t?.completedAtMs ?? null),
+                    failedMs: rel(t?.failedAtMs ?? null),
+                    cleanupMs: rel(t?.cleanupAtMs ?? null),
+                    cleanupOutcome: t?.cleanupOutcome ?? null,
+                    terminalObservedMs: w
+                      ? Math.round(w.observedAtMs - t0)
+                      : null,
+                    status: w?.row?.status ?? null,
+                  }
+                }),
+                buildsOverlap: overlap,
+                buildOverlapMs: overlapMs(timelines),
+              })}
+`,
             )
             const ready = waited.filter((w) => w.row?.status === "ready").length
             const failed = waited.filter(
@@ -601,6 +596,30 @@ describe.skipIf(!ENABLED)(
                   : "FAIL",
               { ready, builtOk: buildsLogOk, reused: workerReuse ?? null },
             )
+            ev.add(
+              label,
+              "EACH_JOB_ALLOCATION_HAS_ITS_OWN_CLEANUP_EVENT",
+              match.ok ? "PASS" : "FAIL",
+              { problems: match.problems.join("; ") },
+            )
+            ev.add(
+              label,
+              "BUILDS_OVERLAPPED_IN_TIME",
+              overlap === "unknown" ? "INCONCLUSIVE" : "PASS",
+              { overlap, overlapMs: overlapMs(timelines) },
+            )
+            if (stage.workers >= 2 && scenario.requests >= 2) {
+              // two separate builds at the same time are what this run looks for; anything else is not shown, not refuted
+              const builtJobs = timelines.filter(
+                (t) => t.buildOutcome !== null,
+              ).length
+              ev.add(
+                label,
+                "DUPLICATE_CONCURRENT_BUILD_OBSERVED",
+                overlap === "yes" && builtJobs >= 2 ? "PASS" : "INCONCLUSIVE",
+                { builtJobs, overlap, overlapMs: overlapMs(timelines) },
+              )
+            }
             ev.add(
               label,
               "EVERY_ALLOCATION_HAS_A_CLEANUP_EVENT",
