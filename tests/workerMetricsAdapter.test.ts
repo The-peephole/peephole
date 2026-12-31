@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs"
 import { describe, expect, it } from "vitest"
 
 import { collectorMetricDefinitions } from "../services/observability/collectorMetrics"
+import { hostMetricDefinitions } from "../services/observability/hostMetrics"
 import {
   WORKER_METRIC_DEFINITIONS,
   WORKER_DURATION_BUCKETS_SECONDS,
@@ -103,11 +104,11 @@ describe("catalogue", () => {
   it("has the documented number of series and respects the cap", () => {
     const doc = readFileSync("docs/METRICS_DESIGN.md", "utf8")
     const marker =
-      /<!-- series-count m1=(\d+) m2=(\d+) m3=(\d+) m4=(\d+) full-v1=(\d+) cap=(\d+) -->/.exec(
+      /<!-- series-count m1=(\d+) m2=(\d+) m3=(\d+) m4=(\d+) m5=(\d+) full-v1=(\d+) cap=(\d+) -->/.exec(
         doc,
       )
     expect(marker).not.toBeNull()
-    const [, m1, m2, m3, m4, full, cap] = (marker ?? []).map(Number)
+    const [, m1, m2, m3, m4, m5, full, cap] = (marker ?? []).map(Number)
     expect(computeSeriesCount(WORKER_METRIC_DEFINITIONS)).toBe(151)
     expect(computeSeriesCount(WORKER_METRIC_DEFINITIONS)).toBe(m1)
     // M2 adds the module's own four series (three counters and build_info)
@@ -127,17 +128,23 @@ describe("catalogue", () => {
       ]),
     ).toBe(353)
     expect(m3).toBe(353)
-    // M4 adds shared state, process, worker loops, the readiness mirror and freshness (70)
-    expect(computeSeriesCount(collectorMetricDefinitions())).toBe(70)
+    // M4 added 70 series (shared state, process, worker loops, the readiness mirror, the freshness of
+    // its three collectors); M5 adds the freshness of the two host collectors (12) and 36 host and
+    // maintenance series, so the catalogue the code builds now is the M5 one. m4 is the recorded history.
+    expect(m4).toBe(423)
+    expect(computeSeriesCount(collectorMetricDefinitions())).toBe(70 + 12)
+    expect(computeSeriesCount(hostMetricDefinitions())).toBe(36)
+    expect(m5).toBe((m4 ?? 0) + 12 + 36)
     expect(
       computeSeriesCount([
         ...selfMetricDefinitions("0.3.1"),
         ...httpMetricDefinitions(),
         ...collectorMetricDefinitions(),
+        ...hostMetricDefinitions(),
         ...WORKER_METRIC_DEFINITIONS,
       ]),
-    ).toBe(423)
-    expect(m4).toBe(423)
+    ).toBe(471)
+    expect(m5).toBe(471)
     expect(cap).toBe(MAX_SERIES)
     expect(full).toBeLessThanOrEqual(MAX_SERIES)
     expect(full).toBeGreaterThanOrEqual(m1 as number)

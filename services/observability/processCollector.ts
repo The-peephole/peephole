@@ -2,6 +2,7 @@ import { monitorEventLoopDelay } from "node:perf_hooks"
 
 import type { WorkerLoopState } from "../shared/workerActivity"
 import type { CollectorDefinition, GaugeValue } from "./collector"
+import { HOST } from "./hostMetrics"
 import {
   EVENT_LOOP_QUANTILES,
   PROCESS,
@@ -38,6 +39,8 @@ export interface ProcessSources {
   readonly heapUsedBytes: () => number
   readonly uptimeSeconds: () => number
   readonly eventLoop: EventLoopWindow
+  /** Seconds since the last maintenance tick finished (a read of the heartbeat); absent: unknown. */
+  readonly maintenanceAgeSeconds?: () => number
   readonly loops: Readonly<
     Partial<Record<QueueFamily, readonly WorkerLoopSource[]>>
   >
@@ -50,6 +53,7 @@ export interface ProcessFacts {
   readonly eventLoop:
     | { readonly p50: number; readonly p99: number; readonly max: number }
     | undefined
+  readonly maintenanceAge: number | undefined
   readonly loops: Readonly<
     Partial<Record<QueueFamily, Readonly<Record<WorkerLoopState, number>>>>
   >
@@ -79,6 +83,7 @@ export function readProcessFacts(sources: ProcessSources): ProcessFacts {
     heap: sources.heapUsedBytes(),
     uptime: sources.uptimeSeconds(),
     eventLoop,
+    maintenanceAge: sources.maintenanceAgeSeconds?.(),
     loops,
   }
 }
@@ -108,6 +113,8 @@ export function processGauges(facts: ProcessFacts): GaugeValue[] {
       },
     )
   }
+  if (facts.maintenanceAge !== undefined)
+    out.push({ name: HOST.maintenanceTickAge, value: facts.maintenanceAge })
   for (const family of QUEUE_FAMILIES) {
     const counts = facts.loops[family]
     if (!counts) continue
@@ -129,6 +136,7 @@ function ownedSeries(): Array<{
     { name: PROCESS.rss },
     { name: PROCESS.heap },
     { name: PROCESS.uptime },
+    { name: HOST.maintenanceTickAge },
   ]
   for (const quantile of EVENT_LOOP_QUANTILES)
     owned.push({ name: PROCESS.eventLoop, labels: { quantile } })
@@ -155,6 +163,7 @@ export function createProcessCollector(
 /** The real sources: Node's own counters and an event-loop delay histogram that exists only while enabled. */
 export function nodeProcessSources(
   loops: ProcessSources["loops"],
+  maintenanceAgeSeconds?: () => number,
 ): ProcessSources {
   // Node records the whole interval between two samples, so every value includes
   // the sampling resolution; the lag is that value minus the resolution (never below 0)
@@ -167,6 +176,7 @@ export function nodeProcessSources(
     heapUsedBytes: () => process.memoryUsage().heapUsed,
     uptimeSeconds: () => process.uptime(),
     loops,
+    maintenanceAgeSeconds,
     eventLoop: {
       read() {
         if (histogram.count === 0) return undefined

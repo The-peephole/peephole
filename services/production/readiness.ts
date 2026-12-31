@@ -250,6 +250,11 @@ export class MaintenanceHeartbeat {
     this.lastFinishedAt = this.now()
   }
 
+  /** Read-only: milliseconds since the last tick finished (success or failure). */
+  ageMs(): number {
+    return Math.max(0, this.now() - this.lastFinishedAt)
+  }
+
   /** `max(5 x interval, 10 min)` without a finished tick is a dead or hung loop. */
   healthy(intervalMs: number): boolean {
     const allowed = Math.max(5 * intervalMs, 10 * 60_000)

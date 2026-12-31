@@ -191,3 +191,21 @@ describe("ReadinessProbe.snapshot (read-only accessor for the metrics mirror)", 
     expect(await sequence(true)).toEqual(await sequence(false))
   })
 })
+
+describe("MaintenanceHeartbeat.ageMs (read-only, for the maintenance tick age metric)", () => {
+  it("is the time since the last finished tick, grows with the clock and resets on a finished tick, and changes no state", async () => {
+    const { MaintenanceHeartbeat } =
+      await import("../services/production/readiness")
+    let now = 1_000
+    const heartbeat = new MaintenanceHeartbeat(() => now)
+    expect(heartbeat.ageMs()).toBe(0)
+    now += 5_000
+    expect(heartbeat.ageMs()).toBe(5_000)
+    expect(heartbeat.ageMs()).toBe(5_000) // reading does not reset it
+    expect(heartbeat.healthy(60_000)).toBe(true)
+    heartbeat.tickFinished()
+    expect(heartbeat.ageMs()).toBe(0)
+    now -= 10 // a clock that stepped back is never a negative age
+    expect(heartbeat.ageMs()).toBe(0)
+  })
+})
