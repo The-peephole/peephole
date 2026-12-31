@@ -114,6 +114,23 @@ export interface SandboxDiskManager {
    * answers false. Optional so that test doubles need not implement it.
    */
   hasAdmissionHeadroom?(expectedOutsideBytes?: number): Promise<boolean>
+  /**
+   * Read-only reading of the numbers the admission rule is built from, for
+   * metrics: how many owned allocations exist, the bytes their markers reserve
+   * outside their images, and the bytes available on the bundles filesystem.
+   * Rejects (never answers 0) when any part cannot be read. Optional so that
+   * test doubles need not implement it.
+   */
+  readAllocationReservation?(): Promise<AllocationReservation>
+}
+
+export interface AllocationReservation {
+  /** Owned, marker-bearing allocations (not retired or in-construction directories). */
+  readonly allocations: number
+  /** The sum of their markers' `reservedOutsideBytes`: the value createAllocation() adds to its requirement. */
+  readonly reservedOutsideBytes: number
+  /** `bavail * bsize` of the bundles filesystem, as the admission rule reads it. */
+  readonly freeBytes: number
 }
 
 export interface LoopbackSandboxDiskManagerOptions {
@@ -282,6 +299,38 @@ export class LoopbackSandboxDiskManager implements SandboxDiskManager {
       }
     }
     return false
+  }
+
+  /**
+   * Read-only: no directory is created (a missing bundles root rejects instead
+   * of being made), no lock is taken (so it never waits for or delays an
+   * allocation) and no state changes. The marker sum is the same
+   * `sumMarkers` that admission uses. Like `hasAdmissionHeadroom`, a read that
+   * races a concurrent create or destroy can fail once without anything being
+   * wrong, so one retry decides; a persistent error rejects and the caller
+   * treats the value as unknown.
+   */
+  async readAllocationReservation(): Promise<AllocationReservation> {
+    let lastError: unknown
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      try {
+        const root = await realpath(this.bundlesRootDir)
+        const allocations = await this.listAllocationsIn(root)
+        const reservedOutsideBytes = await this.sumMarkers(allocations)
+        const filesystem = await this.statFilesystem(root)
+        const freeBytes = filesystem.bavail * filesystem.bsize
+        if (!Number.isSafeInteger(freeBytes) || freeBytes < 0)
+          throw new Error("Bundles filesystem capacity is not a valid number.")
+        return {
+          allocations: allocations.length,
+          reservedOutsideBytes,
+          freeBytes,
+        }
+      } catch (error) {
+        lastError = error
+      }
+    }
+    throw lastError
   }
 
   async createAllocation(
@@ -526,6 +575,12 @@ export class LoopbackSandboxDiskManager implements SandboxDiskManager {
   async listOwnedAllocations(): Promise<SandboxDiskAllocation[]> {
     await mkdir(this.bundlesRootDir, { recursive: true, mode: 0o700 })
     const root = await realpath(this.bundlesRootDir)
+    return this.listAllocationsIn(root)
+  }
+
+  private async listAllocationsIn(
+    root: string,
+  ): Promise<SandboxDiskAllocation[]> {
     const entries = await readdir(root, { withFileTypes: true })
     const allocations: SandboxDiskAllocation[] = []
 
@@ -923,7 +978,13 @@ export class LoopbackSandboxDiskManager implements SandboxDiskManager {
   }
 
   private async sumReservedOutsideBytes(): Promise<number> {
-    const allocations = await this.listOwnedAllocations()
+    return this.sumMarkers(await this.listOwnedAllocations())
+  }
+
+  /** The one place the reservations are added up (admission and the metrics reading share it). */
+  private async sumMarkers(
+    allocations: readonly SandboxDiskAllocation[],
+  ): Promise<number> {
     let total = 0
     for (const allocation of allocations) {
       total += (await this.readMarker(allocation)).reservedOutsideBytes
