@@ -1,6 +1,6 @@
 # STATE.md — where Peephole stands (update in the PR that changes it)
 
-Last verified: 2026-12-31 against `main` = `82dec53` (v0.3.1 line). Rules: `AGENTS.md`. Verify with
+Last verified: 2026-12-31 against `main` = `a2fe93d` plus the readiness implementation (#91). Rules: `AGENTS.md`. Verify with
 `git log` and the code before trusting this file.
 
 ## Shipped baseline
@@ -13,7 +13,7 @@ Last verified: 2026-12-31 against `main` = `82dec53` (v0.3.1 line). Rules: `AGEN
 
 ## In flight
 
-- Draft PRs: readiness design (`docs/READINESS_DESIGN.md`) and its implementation. Do not merge without the owner's order.
+- None. Readiness (#90 design, #91 implementation) is merged; see row 4.
 
 ## Remaining work, in suggested order
 
@@ -22,7 +22,7 @@ Last verified: 2026-12-31 against `main` = `82dec53` (v0.3.1 line). Rules: `AGEN
 | 1   | P3A-1d                 | Merged (#86). Follow-up: no metrics endpoint yet (snapshot only logged at shutdown).                                                                                                                                                                                                                                                                                            | done       |
 | 2   | Cache lifecycle        | Merged (#87): bounded purge of expired cache rows. Capacity limits and job/quota row purging are not covered.                                                                                                                                                                                                                                                                   | done       |
 | 3   | Reclamation gaps       | Merged (#89): retired (`.peephole-destroying-*`) bundles are retried every maintenance tick, removal outside the allocation lock. Real gVisor sandbox and golden-path suites passed with no residue. Still open: the runsc `null-netns` mount outlives all containers (one per state root, harmless, F-4); network and user-env reapers under injected failures on a real host. | low-medium |
-| 4   | Readiness endpoint     | `/readyz` exists but only pings the database. Design decided in `docs/READINESS_DESIGN.md` (this PR); implementation in a separate Draft PR.                                                                                                                                                                                                                                    | low-medium |
+| 4   | Readiness endpoint     | Merged (#90 design, #91): `/readyz` is `{ready}` only and combines database, sandbox-disk admission headroom, per-family worker heartbeat (lease renewal), maintenance liveness and shutdown; reasons are logged as fixed check names. Not covered: runsc probes, metrics endpoint, live proxy behaviour on 503 (unconfirmed). Not exercised on a real host.                    | low-medium |
 | 5   | P2D Stage 2            | Shared in-flight build execution; designed only (`docs/P2D_*`). Large, security-relevant. Do not start before 1-3.                                                                                                                                                                                                                                                              | high       |
 | 6   | Host/verification debt | Real temp-DB suite and M11/M12 combined harness not re-run since P2; follow-ups F-1..F-8 (see below).                                                                                                                                                                                                                                                                           | n/a        |
 
