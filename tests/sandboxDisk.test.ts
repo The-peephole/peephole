@@ -18,7 +18,9 @@ import type {
   ProcessRunResult,
 } from "../services/preview-worker/gvisor/processRunner"
 import {
+  InsufficientHostDiskSpaceError,
   LoopbackSandboxDiskManager,
+  isInsufficientHostDiskSpace,
   MIN_SANDBOX_DISK_LIMIT_BYTES,
   removeDirectoryRecursively,
   type LoopbackSandboxDiskManagerOptions,
@@ -1223,6 +1225,124 @@ describe("LoopbackSandboxDiskManager", () => {
         }).readAllocationReservation(),
       ).rejects.toThrow("persistent")
       expect(always).toBe(2)
+    })
+  })
+
+  describe("a typed error for the host-disk refusal", () => {
+    const hard = MIN_SANDBOX_DISK_LIMIT_BYTES
+    const reserve = 2 * MIN_SANDBOX_DISK_LIMIT_BYTES
+
+    it("refuses with InsufficientHostDiskSpaceError, with the same message, name and numbers", async () => {
+      const required = hard + reserve + 10
+      const failure = await manager(required - 1)
+        .createAllocation({ expectedOutsideBytes: 10 })
+        .catch((error: unknown) => error)
+      expect(failure).toBeInstanceOf(InsufficientHostDiskSpaceError)
+      expect(isInsufficientHostDiskSpace(failure)).toBe(true)
+      const typed = failure as InsufficientHostDiskSpaceError
+      expect(typed.availableBytes).toBe(required - 1)
+      expect(typed.requiredBytes).toBe(required)
+      expect(typed.message).toBe(
+        `Insufficient host disk space for a sandbox: ${String(required - 1)} bytes available, ${String(required)} required.`,
+      )
+      expect(typed.name).toBe("Error") // logs and String(error) are as before
+      expect(String(typed)).toMatch(/^Error: Insufficient host disk space/)
+      expect(await manager().listOwnedAllocations()).toEqual([])
+    })
+
+    it("a bundle's reservation counts toward the refusal, which stays typed", async () => {
+      const first = hard + reserve + 10
+      const disks = manager(first)
+      await disks.createAllocation({ expectedOutsideBytes: 10 })
+      const failure = await disks
+        .createAllocation({ expectedOutsideBytes: 10 })
+        .catch((error: unknown) => error)
+      expect(isInsufficientHostDiskSpace(failure)).toBe(true)
+    })
+
+    /** A clock that jumps 20 s per reading, so a wait for the allocation lock times out at once. */
+    const fastClock = () => {
+      let t = Date.now()
+      return () => new Date((t += 20_000))
+    }
+
+    it("the second check (after the image is allocated) is typed too: the bundle was published, cleanup needs the lock the allocation still holds, and the typed refusal survives in the AggregateError", async () => {
+      let calls = 0
+      const failure = await manager(0, {
+        now: fastClock(),
+        statFilesystem: async () => {
+          calls += 1
+          // the first (admission) check passes, the check after fallocate does not
+          return {
+            bavail: calls === 1 ? Number.MAX_SAFE_INTEGER : 1,
+            bsize: 1,
+            ffree: 10,
+          }
+        },
+      })
+        .createAllocation({ expectedOutsideBytes: 10 })
+        .catch((error: unknown) => error)
+      expect(calls).toBeGreaterThanOrEqual(2)
+      expect(isInsufficientHostDiskSpace(failure)).toBe(true)
+    })
+
+    it("stays recognisable inside nested aggregates, and only there", () => {
+      const typed = new InsufficientHostDiskSpaceError(1, 2)
+      expect(
+        isInsufficientHostDiskSpace(
+          new AggregateError([new Error("a"), typed], "x"),
+        ),
+      ).toBe(true)
+      expect(
+        isInsufficientHostDiskSpace(
+          new AggregateError([new AggregateError([typed], "inner")], "outer"),
+        ),
+      ).toBe(true)
+      expect(
+        isInsufficientHostDiskSpace(
+          new AggregateError([new Error("a"), new Error("b")], "x"),
+        ),
+      ).toBe(false)
+    })
+
+    it("is not fooled by text: a plain failure that mentions disk space, or a failed tool, is a general failure", async () => {
+      expect(
+        isInsufficientHostDiskSpace(
+          new Error(
+            "Insufficient host disk space for a sandbox: 1 bytes available, 2 required.",
+          ),
+        ),
+      ).toBe(false)
+      expect(
+        isInsufficientHostDiskSpace(
+          new Error("fallocate: No space left on device"),
+        ),
+      ).toBe(false)
+      expect(
+        isInsufficientHostDiskSpace(new AggregateError([new Error("x")], "y")),
+      ).toBe(false)
+      expect(isInsufficientHostDiskSpace(undefined)).toBe(false)
+      expect(isInsufficientHostDiskSpace("Insufficient host disk space")).toBe(
+        false,
+      )
+      tools.failCommand = "fallocate"
+      const failure = await manager(Number.MAX_SAFE_INTEGER, {
+        now: fastClock(),
+      })
+        .createAllocation({ expectedOutsideBytes: 10 })
+        .catch((error: unknown) => error)
+      expect(failure).toBeInstanceOf(Error)
+      expect(isInsufficientHostDiskSpace(failure)).toBe(false)
+    })
+
+    it("refusal conditions did not move: the boundary is still hard + reserve + outside + reserved", async () => {
+      const required = hard + reserve + 10
+      await expect(
+        manager(required).createAllocation({ expectedOutsideBytes: 10 }),
+      ).resolves.toBeDefined()
+      await expect(
+        manager(required - 1).createAllocation({ expectedOutsideBytes: 10 }),
+      ).rejects.toThrow(/Insufficient host disk space/)
     })
   })
 })
