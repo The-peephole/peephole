@@ -178,6 +178,137 @@ describeWithPostgres("PostgreSQL integration", () => {
     )
   })
 
+  it("reports the terminal elapsed time on the database clock, once, only for a real transition", async () => {
+    const store = new PostgresPreviewJobStore(database)
+    const HOUR = 3_600_000
+    const seen: Array<{ result: string; elapsedMs?: number }> = []
+    const observe = (transition: { result: string; elapsedMs?: number }) => {
+      seen.push(transition)
+    }
+    const admit = async (status: StoredPreviewJob["status"] = "queued") => {
+      // createdAt is the API's clock and is deliberately wrong (a day in the past): it must not matter
+      const job = {
+        ...createJob(),
+        status,
+        createdAt: new Date(Date.now() - 24 * HOUR).toISOString(),
+      }
+      jobIds.push(job.id)
+      await store.createOrGet({
+        requesterId: job.requesterId,
+        idempotencyKey: `request-${job.id}`,
+        requestFingerprint: `fingerprint-${job.id}`,
+        job,
+      })
+      return job
+    }
+
+    // ready: the queue row is two hours old on the database clock
+    const done = await admit()
+    await database.query(
+      "UPDATE peephole_preview_queue SET created_at = now() - interval '2 hours' WHERE job_id = $1",
+      [done.id],
+    )
+    const completed = await store.update(
+      done.id,
+      (job) => ({ ...job, status: "ready" }),
+      observe,
+    )
+    expect(completed.status).toBe("ready")
+    expect(seen).toHaveLength(1)
+    expect(seen[0]?.result).toBe("ready")
+    expect(seen[0]?.elapsedMs).toBeGreaterThanOrEqual(2 * HOUR)
+    expect(seen[0]?.elapsedMs).toBeLessThan(2 * HOUR + 120_000)
+
+    // a replay of the completion, and a later failure of a finished job, are not new terminal events
+    await store.update(done.id, (job) => ({ ...job, status: "ready" }), observe)
+    await store.update(
+      done.id,
+      (job) => ({ ...job, status: "failed" }),
+      observe,
+    )
+    expect(seen).toHaveLength(1)
+
+    // failed: observed as failed, same clock
+    const broken = await admit()
+    await database.query(
+      "UPDATE peephole_preview_queue SET created_at = now() - interval '30 minutes' WHERE job_id = $1",
+      [broken.id],
+    )
+    await store.update(
+      broken.id,
+      (job) => ({ ...job, status: "failed", errorCode: "BUILD_FAILED" }),
+      observe,
+    )
+    expect(seen).toHaveLength(2)
+    expect(seen[1]?.result).toBe("failed")
+    expect(seen[1]?.elapsedMs).toBeGreaterThanOrEqual(30 * 60_000)
+    expect(seen[1]?.elapsedMs).toBeLessThan(30 * 60_000 + 120_000)
+
+    // progress is not a terminal event
+    const running = await admit()
+    await store.update(
+      running.id,
+      (job) => ({ ...job, status: "building" }),
+      observe,
+    )
+    expect(seen).toHaveLength(2)
+
+    // no queue row (already acknowledged): the transition is real but its duration is unknown, not 0
+    const acknowledged = await admit()
+    await database.query(
+      "DELETE FROM peephole_preview_queue WHERE job_id = $1",
+      [acknowledged.id],
+    )
+    await store.update(
+      acknowledged.id,
+      (job) => ({ ...job, status: "ready" }),
+      observe,
+    )
+    expect(seen).toHaveLength(3)
+    expect(seen[2]).toEqual({ result: "ready" })
+
+    // a queue row from the future (the clock went back): unknown, not 0
+    const skewed = await admit()
+    await database.query(
+      "UPDATE peephole_preview_queue SET created_at = now() + interval '1 hour' WHERE job_id = $1",
+      [skewed.id],
+    )
+    await store.update(
+      skewed.id,
+      (job) => ({ ...job, status: "ready" }),
+      observe,
+    )
+    expect(seen).toHaveLength(4)
+    expect(seen[3]).toEqual({ result: "ready" })
+
+    // the same terminal update without an observer works, and a replay with one measures nothing
+    const quiet = await admit()
+    expect(
+      (await store.update(quiet.id, (job) => ({ ...job, status: "ready" })))
+        .status,
+    ).toBe("ready")
+    await store.update(
+      quiet.id,
+      (job) => ({ ...job, status: "ready" }),
+      observe,
+    )
+    expect(seen).toHaveLength(4)
+
+    // an update that throws rolls back and is not observed
+    const rejected = await admit()
+    await expect(
+      store.update(
+        rejected.id,
+        () => {
+          throw new Error("invalid transition")
+        },
+        observe,
+      ),
+    ).rejects.toThrow("invalid transition")
+    expect(seen).toHaveLength(4)
+    expect((await store.get(rejected.id))?.status).toBe("queued")
+  })
+
   it("reports queue wait on the database clock for fresh, retried and recovered leases", async () => {
     const store = new PostgresPreviewJobStore(database)
     const queue = new PostgresPreviewQueue(database)

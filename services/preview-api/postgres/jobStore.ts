@@ -1,6 +1,12 @@
 import type { QueryResultRow } from "pg"
 
-import type { PreviewJobStore, StoredPreviewJob } from "../ports"
+import {
+  notifyTerminal,
+  terminalTransitionOf,
+  type PreviewJobStore,
+  type PreviewJobTerminalObserver,
+  type StoredPreviewJob,
+} from "../ports"
 import { PreviewControlError } from "../errors"
 import type { PostgresDatabase, SqlExecutor } from "./database"
 
@@ -20,6 +26,8 @@ interface PreviewJobRow extends QueryResultRow {
   created_at: Date | string
   updated_at: Date | string
   expires_at: Date | string
+  /** Only on the RETURNING of a terminal update; database clock, ms. */
+  terminal_elapsed_ms?: number | null
 }
 
 const SELECT_JOB = `
@@ -136,8 +144,12 @@ export class PostgresPreviewJobStore implements PreviewJobStore {
   async update(
     jobId: string,
     update: (current: StoredPreviewJob) => StoredPreviewJob,
+    onTerminal?: PreviewJobTerminalObserver,
   ): Promise<StoredPreviewJob> {
-    return this.database.transaction(async (client) => {
+    let observed:
+      { result: "ready" | "failed"; elapsedMs: number | undefined } | undefined
+    const stored = await this.database.transaction(async (client) => {
+      observed = undefined
       const selected = await client.query<PreviewJobRow>(
         `${SELECT_JOB} WHERE id = $1 FOR UPDATE`,
         [jobId],
@@ -154,15 +166,52 @@ export class PostgresPreviewJobStore implements PreviewJobStore {
 
       const next = update(toStoredJob(current))
       assertImmutableIdentity(current, next)
-      return persistUpdate(client, next)
+      const result = terminalTransitionOf(current.status, next.status)
+      // The duration is computed in the UPDATE only when someone observes it and
+      // this update really finishes an active job; otherwise the statement is the
+      // original one, with no extra expression and no clock read.
+      const persisted = await persistUpdate(
+        client,
+        next,
+        onTerminal !== undefined && result !== undefined,
+      )
+      if (result) {
+        observed = { result, elapsedMs: persisted.elapsedMs }
+      }
+      return persisted.job
     })
+    // only after the transaction committed: a rolled-back update is never observed
+    if (observed) {
+      const { result, elapsedMs } = observed
+      notifyTerminal(
+        onTerminal,
+        elapsedMs === undefined ? { result } : { result, elapsedMs },
+      )
+    }
+    return stored
   }
 }
+
+/**
+ * RETURNING of a terminal update that is observed: the admission-to-terminal
+ * time on the database clock only (the queue row was created with now() in the
+ * admission transaction), taken in the statement that already runs. The raw
+ * value is returned: a negative one (a clock that went back, a queue row from the
+ * future) is not turned into 0 here, the caller treats it as unknown. NULL when
+ * there is no queue row.
+ */
+const ELAPSED_RETURNING = `RETURNING *,
+        (
+          SELECT EXTRACT(EPOCH FROM (clock_timestamp() - queue.created_at)) * 1000
+          FROM peephole_preview_queue AS queue
+          WHERE queue.job_id = peephole_preview_jobs.id
+        )::double precision AS terminal_elapsed_ms`
 
 async function persistUpdate(
   client: SqlExecutor,
   job: StoredPreviewJob,
-): Promise<StoredPreviewJob> {
+  measureElapsed: boolean,
+): Promise<{ job: StoredPreviewJob; elapsedMs: number | undefined }> {
   const result = await client.query<PreviewJobRow>(
     `
       UPDATE peephole_preview_jobs
@@ -177,7 +226,7 @@ async function persistUpdate(
           updated_at = $10,
           expires_at = $11
       WHERE id = $1
-      RETURNING *
+      ${measureElapsed ? ELAPSED_RETURNING : "RETURNING *"}
     `,
     [
       job.id,
@@ -203,7 +252,14 @@ async function persistUpdate(
     )
   }
 
-  return toStoredJob(row)
+  const elapsed = row.terminal_elapsed_ms
+  return {
+    job: toStoredJob(row),
+    elapsedMs:
+      typeof elapsed === "number" && Number.isFinite(elapsed) && elapsed >= 0
+        ? elapsed
+        : undefined,
+  }
 }
 
 function jobValues(input: {
