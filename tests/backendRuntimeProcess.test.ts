@@ -1061,42 +1061,73 @@ describe("GVisorBackendRuntimeProcess", () => {
     expect(killCall?.args).not.toContain("SIGKILL")
   })
 
-  it("does not wait the full grace period once the process exits promptly", async () => {
-    const processRunner = new FakeProcessRunner()
-    const runtime = new GVisorBackendRuntimeProcess({
-      processRunner,
-      stopGraceMs: 5_000,
-    })
-    const handle = await runtime.start(fakeWorkspace(bundleDir, "127.0.0.1"), {
-      ...plan,
-      internalPort: port,
+  describe("stop() grace period (deterministic fake timers)", () => {
+    // start() uses real sockets, so timers are faked only after it returned and
+    // are always restored, even when an assertion fails.
+    afterEach(() => {
+      vi.clearAllTimers()
+      vi.useRealTimers()
     })
 
-    const startedAt = Date.now()
-    await handle.stop()
+    const started = async (
+      processRunner: FakeProcessRunner,
+      stopGraceMs: number,
+    ) => {
+      const runtime = new GVisorBackendRuntimeProcess({
+        processRunner,
+        stopGraceMs,
+      })
+      return runtime.start(fakeWorkspace(bundleDir, "127.0.0.1"), {
+        ...plan,
+        internalPort: port,
+      })
+    }
+    const deletes = (processRunner: FakeProcessRunner) =>
+      processRunner.calls.filter((call) => call.args.includes("delete")).length
+    const kills = (processRunner: FakeProcessRunner) =>
+      processRunner.calls.filter((call) => call.args.includes("kill")).length
 
-    expect(Date.now() - startedAt).toBeLessThan(1_000)
-  })
+    it("does not wait the full grace period once the process exits promptly", async () => {
+      const processRunner = new FakeProcessRunner()
+      const handle = await started(processRunner, 5_000)
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] })
 
-  it("still force-deletes after a bounded grace period when the process never exits", async () => {
-    const processRunner = new FakeProcessRunner()
-    processRunner.killResolvesRun = false
-    const runtime = new GVisorBackendRuntimeProcess({
-      processRunner,
-      stopGraceMs: 20,
+      // No timer is ever advanced: if stop() waited for the grace period it
+      // would never settle (the test would time out instead of passing).
+      await handle.stop()
+
+      expect(kills(processRunner)).toBe(1)
+      expect(deletes(processRunner)).toBe(1)
     })
-    const handle = await runtime.start(fakeWorkspace(bundleDir, "127.0.0.1"), {
-      ...plan,
-      internalPort: port,
+
+    it("force-deletes a process that never exits only after the grace period, not before", async () => {
+      const processRunner = new FakeProcessRunner()
+      processRunner.killResolvesRun = false
+      const handle = await started(processRunner, 20)
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] })
+
+      let settled = false
+      const stopping = handle.stop().finally(() => {
+        settled = true
+      })
+      // Let stop() reach its grace wait: SIGTERM sent, exactly one timer armed.
+      await vi.advanceTimersByTimeAsync(0)
+      expect(kills(processRunner)).toBe(1)
+      expect(vi.getTimerCount()).toBe(1)
+
+      await vi.advanceTimersByTimeAsync(19)
+      expect(deletes(processRunner)).toBe(0)
+      expect(settled).toBe(false)
+
+      await vi.advanceTimersByTimeAsync(1)
+      await stopping
+      expect(deletes(processRunner)).toBe(1)
+      expect(settled).toBe(true)
     })
 
-    const startedAt = Date.now()
-    await handle.stop()
-
-    expect(Date.now() - startedAt).toBeGreaterThanOrEqual(20)
-    expect(
-      processRunner.calls.some((call) => call.args.includes("delete")),
-    ).toBe(true)
+    it("restores real timers after the grace tests (no leaked fake clock)", () => {
+      expect(vi.isFakeTimers()).toBe(false)
+    })
   })
 
   it.each([
