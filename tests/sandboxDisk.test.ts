@@ -19,6 +19,7 @@ import type {
 } from "../services/preview-worker/gvisor/processRunner"
 import {
   InsufficientHostDiskSpaceError,
+  type SandboxDiskAllocation,
   LoopbackSandboxDiskManager,
   isInsufficientHostDiskSpace,
   MIN_SANDBOX_DISK_LIMIT_BYTES,
@@ -1266,7 +1267,7 @@ describe("LoopbackSandboxDiskManager", () => {
       return () => new Date((t += 20_000))
     }
 
-    it("the second check (after the image is allocated) is typed too: the bundle was published, cleanup needs the lock the allocation still holds, and the typed refusal survives in the AggregateError", async () => {
+    it("the second check (after the image is allocated) is typed too, and the original error is what the caller gets", async () => {
       let calls = 0
       const failure = await manager(0, {
         now: fastClock(),
@@ -1344,6 +1345,255 @@ describe("LoopbackSandboxDiskManager", () => {
         manager(required - 1).createAllocation({ expectedOutsideBytes: 10 }),
       ).rejects.toThrow(/Insufficient host disk space/)
     })
+  })
+
+  describe("a failure after the bundle was published cleans it up under the lock it holds", () => {
+    const LOCK = ".peephole-disk-allocation.lock"
+
+    /**
+     * Each reading of this clock is 20 s later than the last, so a wait for the
+     * allocation lock reaches its 10 s deadline at once. The old code waited for
+     * a lock it held itself; with this clock that wait fails immediately and
+     * deterministically instead of after 10 real seconds. The fixed code never
+     * waits, so the clock cannot affect it.
+     */
+    const fastClock = () => {
+      let t = Date.now()
+      return () => new Date((t += 20_000))
+    }
+    /** The first admission check passes, every later one (the one after fallocate) fails. */
+    const failsAfterFallocate = () => {
+      let calls = 0
+      return async () => {
+        calls += 1
+        return {
+          bavail: calls === 1 ? Number.MAX_SAFE_INTEGER : 1,
+          bsize: 1,
+          ffree: 10,
+        }
+      }
+    }
+    const names = async () => (await readdirNames(bundlesRootDir)).sort()
+
+    it("host disk short after fallocate: the original typed error comes back, and nothing is left behind", async () => {
+      const disks = manager(0, {
+        now: fastClock(),
+        statFilesystem: failsAfterFallocate(),
+      })
+      const failure = await disks
+        .createAllocation({ expectedOutsideBytes: 10 })
+        .catch((error: unknown) => error)
+      // old code: an AggregateError whose second member is the lock timeout, and a bundle still on disk
+      expect(failure).toBeInstanceOf(InsufficientHostDiskSpaceError)
+      expect(failure).not.toBeInstanceOf(AggregateError)
+      expect(await names()).toEqual([]) // no bundle, no retired bundle, no temporary directory, no lock
+      expect(await manager().listOwnedAllocations()).toEqual([])
+    })
+
+    it("the same through a fallocate that fails, and a directory sync that fails after publication", async () => {
+      tools.failCommand = "fallocate"
+      const viaTool = await manager(Number.MAX_SAFE_INTEGER, {
+        now: fastClock(),
+      })
+        .createAllocation({ expectedOutsideBytes: 10 })
+        .catch((error: unknown) => error)
+      expect(viaTool).toBeInstanceOf(Error)
+      expect(viaTool).not.toBeInstanceOf(AggregateError)
+      expect(String((viaTool as Error).message)).toMatch(/fallocate/)
+      expect(await names()).toEqual([])
+
+      tools.failCommand = null
+      let syncs = 0
+      const syncFailure = new Error("disk sync failed")
+      const viaSync = await manager(Number.MAX_SAFE_INTEGER, {
+        now: fastClock(),
+        syncDirectory: async (candidate) => {
+          syncs += 1
+          // the sync of the bundles root that follows publication; cleanup syncs must still work
+          if (syncs === 2 && candidate === bundlesRootDir) throw syncFailure
+        },
+      })
+        .createAllocation({ expectedOutsideBytes: 10 })
+        .catch((error: unknown) => error)
+      expect(viaSync).toBe(syncFailure)
+      expect(await names()).toEqual([])
+    })
+
+    it("a failure before publication is still cleaned up as before (nothing was published, nothing to retire)", async () => {
+      const disks = manager(0, {
+        now: fastClock(),
+        statFilesystem: async () => ({ bavail: 1, bsize: 1, ffree: 1 }),
+      })
+      await expect(
+        disks.createAllocation({ expectedOutsideBytes: 10 }),
+      ).rejects.toBeInstanceOf(InsufficientHostDiskSpaceError)
+      expect(await names()).toEqual([])
+    })
+
+    it("does not call destroyAllocation, which would take the lock again", async () => {
+      const disks = manager(0, {
+        now: fastClock(),
+        statFilesystem: failsAfterFallocate(),
+      })
+      let called = 0
+      const original = disks.destroyAllocation.bind(disks)
+      disks.destroyAllocation = async (allocation) => {
+        called += 1
+        return original(allocation)
+      }
+      await disks
+        .createAllocation({ expectedOutsideBytes: 10 })
+        .catch(() => undefined)
+      expect(called).toBe(0)
+    })
+
+    it("the slow recursive removal runs after the lock is released, on a bundle that is already retired and no longer reserved", async () => {
+      const seen: Array<{
+        lock: boolean
+        retiredName: string
+        owned: number
+        reserved: number
+      }> = []
+      const reader = manager()
+      const disks = manager(0, {
+        now: fastClock(),
+        statFilesystem: failsAfterFallocate(),
+        removeDirectory: async (candidate) => {
+          const lock = await lstat(path.join(bundlesRootDir, LOCK)).then(
+            () => true,
+            () => false,
+          )
+          const reading = await reader.readAllocationReservation()
+          seen.push({
+            lock,
+            retiredName: path.basename(candidate),
+            owned: reading.allocations,
+            reserved: reading.reservedOutsideBytes,
+          })
+          await removeDirectoryRecursively(candidate)
+        },
+      })
+      // another bundle stays alive: only the failed one may release its reservation
+      const keep = await manager().createAllocation({
+        expectedOutsideBytes: 25,
+      })
+      await disks
+        .createAllocation({ expectedOutsideBytes: 10 })
+        .catch(() => undefined)
+      expect(seen).toHaveLength(1)
+      expect(seen[0]?.lock).toBe(false)
+      expect(seen[0]?.retiredName).toMatch(
+        /^\.peephole-destroying-[a-f\d]{32}$/,
+      )
+      expect(seen[0]?.owned).toBe(1)
+      expect(seen[0]?.reserved).toBe(25)
+      expect(await manager().readOwnedAllocation(keep.bundleDir)).toEqual(keep)
+    })
+
+    it("if the cleanup itself fails the original error and the cleanup error are both kept", async () => {
+      const removal = new Error("recursive removal failed")
+      const disks = manager(0, {
+        now: fastClock(),
+        statFilesystem: failsAfterFallocate(),
+        removeDirectory: async () => {
+          throw removal
+        },
+      })
+      const failure = await disks
+        .createAllocation({ expectedOutsideBytes: 10 })
+        .catch((e: unknown) => e)
+      expect(failure).toBeInstanceOf(AggregateError)
+      const members = (failure as AggregateError).errors
+      expect(members[0]).toBeInstanceOf(InsufficientHostDiskSpaceError)
+      expect(members[1]).toBe(removal)
+      expect(isInsufficientHostDiskSpace(failure)).toBe(true)
+      // the bundle was retired (it no longer counts as an allocation or a reservation) and is left for the sweep
+      const left = await names()
+      expect(
+        left.filter((n) => n.startsWith(".peephole-destroying-")),
+      ).toHaveLength(1)
+      expect(left.some((n) => /^peephole-[a-f\d]{32}$/.test(n))).toBe(false)
+      expect(await manager().readAllocationReservation()).toMatchObject({
+        allocations: 0,
+        reservedOutsideBytes: 0,
+      })
+      // the periodic sweep (#89) finishes the removal, as for any retired bundle
+      expect(await manager().reapRetiredAllocations()).toBe(1)
+      expect(await names()).toEqual([])
+    })
+
+    it("if the workspace safety proof fails the bundle is kept, still reserved, and both errors are kept", async () => {
+      tools.findmntError = true // the mount proof cannot be made
+      const disks = manager(0, {
+        now: fastClock(),
+        statFilesystem: failsAfterFallocate(),
+      })
+      const failure = await disks
+        .createAllocation({ expectedOutsideBytes: 10 })
+        .catch((e: unknown) => e)
+      expect(failure).toBeInstanceOf(AggregateError)
+      expect((failure as AggregateError).errors[0]).toBeInstanceOf(
+        InsufficientHostDiskSpaceError,
+      )
+      expect((failure as AggregateError).errors).toHaveLength(2)
+      // fail closed: nothing was retired or removed, and the reservation is still held
+      expect(await manager().readAllocationReservation()).toMatchObject({
+        allocations: 1,
+        reservedOutsideBytes: 10,
+      })
+      expect(
+        (await names()).some((n) => n.startsWith(".peephole-destroying-")),
+      ).toBe(false)
+      tools.findmntError = false
+      const [kept] = await manager().listOwnedAllocations()
+      await manager().destroyAllocation(kept as SandboxDiskAllocation)
+      expect(await names()).toEqual([])
+    })
+
+    it("a destroy of an allocation that was created normally behaves as before", async () => {
+      const disks = manager()
+      const allocation = await disks.createAllocation({
+        expectedOutsideBytes: 10,
+      })
+      await disks.destroyAllocation(allocation)
+      expect(await names()).toEqual([])
+      await expect(disks.destroyAllocation(allocation)).rejects.toThrow()
+    })
+
+    itOnLinux(
+      "while the failed allocation's bundle is being removed, a competing allocation and a reaper are not blocked by it",
+      async () => {
+        let release!: () => void
+        const gate = new Promise<void>((resolve) => (release = resolve))
+        let removing = false
+        const failing = manager(0, {
+          now: fastClock(),
+          statFilesystem: failsAfterFallocate(),
+          removeDirectory: async (candidate) => {
+            removing = true
+            await gate
+            await removeDirectoryRecursively(candidate)
+          },
+        })
+        const failed = failing
+          .createAllocation({ expectedOutsideBytes: 10 })
+          .catch((e: unknown) => e)
+        for (let i = 0; i < 200 && !removing; i += 1)
+          await new Promise((r) => setTimeout(r, 10))
+        expect(removing).toBe(true)
+        // the removal is stuck; the lock is free, so others proceed (they would time out if the removal held it)
+        const competitor = await manager(Number.MAX_SAFE_INTEGER, {
+          processExists: (pid) => pid === process.pid,
+        }).createAllocation({ expectedOutsideBytes: 5 })
+        expect(await failing.reapRetiredAllocations()).toBe(0) // the in-flight removal is skipped, not raced
+        release()
+        expect(await failed).toBeInstanceOf(InsufficientHostDiskSpaceError)
+        expect(
+          await manager().readOwnedAllocation(competitor.bundleDir),
+        ).toEqual(competitor)
+        expect(await names()).toEqual([path.basename(competitor.bundleDir)])
+      },
+    )
   })
 })
 
