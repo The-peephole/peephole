@@ -677,3 +677,24 @@ Never restart or touch a production Peephole service for a test failure.
 | Credential tmpfs not empty | Inspect `<tmpfs run>/{user-env,secrets,db-credentials}`; `teardown` unmounts the dedicated tmpfs once no run directory or other mount remains |
 | Process ownership ambiguous | Stop; do not kill by name. Identify only `runsc` processes whose `--root` is the dedicated state dir |
 | Rootfs stale (bootstrap mismatch) | Build a new rootfs at a new path (section 3); never rebuild in place |
+
+## Sequencing M11, M12 and the combined harness on one host (verified 2026-12-31)
+
+One suite at a time; after each, check that no runsc process, loop, extra link, netns, iptables
+rule, mount or tenant database/role remains and compare the host snapshot before acting on anything.
+Order that worked at `main` `05d4447` (M11 7/7, M12 13/13, combined 1/1):
+
+1. Create the test parent, the new rootfs and the dedicated PostgreSQL root with the guarded scripts;
+   write the two attestations only after reviewing the host. Keep WSL alive for the whole session: the
+   attestations are bound to the boot ID and `/run` is cleared on an idle restart.
+2. M11 (`realTemporaryDatabaseRuntime`): needs `PEEPHOLE_M11_REAL_GVISOR_POSTGRES_URL` (TCP, locked
+   host/port) and a test-specific `PEEPHOLE_GVISOR_BASE_ROOTFS`; the cluster needs the extra
+   provisioner HBA rule for this phase only. It leaves an empty `/run/peephole`.
+3. Remove that empty `/run/peephole` (prove it empty first). M12 and the combined harness refuse it.
+4. M12 (`realUserEnvironmentRuntime`) with the four `PEEPHOLE_M12_TEST_*` roots; temporary `ip_forward=1`.
+5. Drop the extra HBA rule so exactly three active rules remain, `pg_ctl reload`, then run the combined harness.
+6. Teardown: stop the tenant PostgreSQL (fast), remove only `pphdb0`, run `m12-test-host.sh teardown <parent>`
+   (needs `node` on PATH; it does not remove the PostgreSQL root), then remove the test-owned PostgreSQL root
+   and credential file by exact path.
+
+If a step fails or leaves residue, stop: preserve the evidence, do not retry or force-delete.

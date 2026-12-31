@@ -10,6 +10,28 @@ prove that assertion was observed. See
 The separately managed security approval item (B3) has no closure evidence
 in the reviewed packet and is not cleared by the Canary or PR #60.
 
+**2026-12-31 update (the note above is kept as the 2026-10-16 record).** It describes the
+reviewed Canary packet of that date. Since then this harness has passed on a real dedicated
+Linux host:
+
+- P0-C2F, 2026-12-28/29 (`f4`, `f5`, and the two runs recorded in PR #74 after the
+  `runscListProvesNoContainers()` fix): 1 test passed, all stages PASS.
+- P4C, 2026-12-31, `main` `05d4447`: `realCombinedEnvironmentRuntime` 1/1, stages
+  `preflight, setup, fullstack, readiness, materials, config, query, secret, stop, reclamation`
+  all PASS, `resourcesPreserved:false`, zero residue (11.2 s). Companion runs in the same
+  session: M11 7/7 and M12 13/13.
+
+What those passes are, and are not:
+
+| Statement | Evidence level |
+| --- | --- |
+| The `query` stage passed | **Direct**: the harness asserts the pinned backend's `/api/db-check` result and reports the stage PASS in its structured output. |
+| A real SQL statement ran against the tenant database | **Indirect**: the pinned `/api/db-check` returns connected only after a real `pg` client connects and completes `CREATE TABLE`/`SELECT 1`, so the stage PASS implies it. The individual SQL/HTTP exchange is **not** stored or itemised; this document does not claim a recorded receipt. |
+| The original Canary packet contains a query receipt | **No** (unchanged from the 2026-10-16 note). |
+| Journal / H1 SIGKILL results | Out of scope of this harness; still as stated in the M12 runbook. |
+
+The B3 security approval item is unchanged by this update.
+
 ## Baseline and verification gap
 
 Baseline main: `eb1c14d4c9b935c91b9cdcbbd9887f4dfb1ba83f`, including merged

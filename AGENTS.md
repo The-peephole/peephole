@@ -35,6 +35,19 @@ Run from a clean checkout of the branch (`npm ci` first):
 - WSL `.wslconfig`, system packages, `/srv`, `/run/peephole`: do not change without approval.
 - No AWS or any paid resource, no production deploy, no Chrome Web Store update.
 
+## Safe scripts on WSL and Windows mounts
+
+Written after a failed `git clone` let a script run a Linux `npm ci` inside the Windows checkout (2026-12-31;
+only ignored files were damaged and repaired). For any script that writes (`npm ci`, build, tests, setup):
+
+- `set -eu` (plus `pipefail` where pipes matter); the first failed step stops the script. Never continue after a failed clone or `cd`.
+- Use an absolute work directory on the Linux filesystem. Before the first writing command check: it exists and `cd` succeeded,
+  the physical path is not under `/mnt/*`, it is the git top level, `HEAD` equals the expected full SHA, the tree is clean. Re-check after the run.
+- Never run a Linux package manager or build with a Windows-mounted working directory. Clone into WSL from a `git bundle`
+  (cloning from `/mnt/c` fails on safe.directory ownership); do not widen `safe.directory` globally.
+- Real-environment suites: one at a time, host snapshot before and after, stop on any foreign process, marker path or residue;
+  do not retry or force-delete after a failure. Remove only resources the run created, by exact path.
+
 ## Architecture to preserve
 
 - Extension content scripts never get an arbitrary-fetch primitive; background does fixed, validated calls.
