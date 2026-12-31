@@ -28,7 +28,30 @@ function run(args: string[], env: Record<string, string> = {}) {
     encoding: "utf8",
     env: { ...process.env, ...env },
   })
-  return { status: result.status, out: `${result.stdout}${result.stderr}` }
+  return {
+    status: result.status,
+    signal: result.signal,
+    stdout: result.stdout,
+    stderr: result.stderr,
+    out: `${result.stdout}${result.stderr}`,
+    // which fixture and which invocation this was, for a failing assertion
+    label: `args=${args.join(" ")} tarball=${path.basename(env.GVISOR_TARBALL ?? "-")}`,
+  }
+}
+
+type RunResult = ReturnType<typeof run>
+
+/** Fails with status, signal, fixture, stdout and stderr in the message. */
+function expectSuccess(result: RunResult) {
+  expect(
+    result.status,
+    [
+      `exit status ${String(result.status)}, signal ${String(result.signal)}`,
+      result.label,
+      `stdout: ${result.stdout}`,
+      `stderr: ${result.stderr}`,
+    ].join("\n"),
+  ).toBe(0)
 }
 
 async function sha512(file: string): Promise<string> {
@@ -55,6 +78,8 @@ describe.skipIf(!toolsAvailable)(
     let traversal: string
     let withSymlink: string
     let wrongVersion: string
+    let slowSecondLine: string
+    let failingAfterVersionLine: string
 
     const tar = (name: string, dir: string, extra: string[] = []) => {
       const out = path.join(work, name)
@@ -106,6 +131,31 @@ describe.skipIf(!toolsAvailable)(
       await symlink("/etc/passwd", path.join(linked, "gvisor-bin", "evil"))
       withSymlink = tar("symlink.tar.bz2", linked)
       wrongVersion = tar("wrong.tar.bz2", await makeTree("wrong", "19990101.0"))
+      // Prints the release line, then keeps running: a reader that stops after
+      // the first line (`| head -n 1`) is gone before the second line is
+      // written, so runsc dies of SIGPIPE. Deterministic, not a timing guess.
+      const slow = await makeTree("slow", V1)
+      await writeFile(
+        path.join(slow, "runsc"),
+        `#!/bin/sh
+echo "runsc version release-${V1}"
+sleep 0.4
+echo "spec: 1.2.1"
+`,
+        { mode: 0o755 },
+      )
+      slowSecondLine = tar("slow.tar.bz2", slow)
+      // Right release line, but runsc itself fails: must never count as valid.
+      const failing = await makeTree("failing", V1)
+      await writeFile(
+        path.join(failing, "runsc"),
+        `#!/bin/sh
+echo "runsc version release-${V1}"
+exit 3
+`,
+        { mode: 0o755 },
+      )
+      failingAfterVersionLine = tar("failing.tar.bz2", failing)
     })
 
     afterAll(async () => {
@@ -145,7 +195,7 @@ describe.skipIf(!toolsAvailable)(
 
     it("installs the binaries and keeps the helper directory next to runsc", async () => {
       const prefix = await freshPrefix()
-      expect(install(prefix, v1).status).toBe(0)
+      expectSuccess(install(prefix, v1))
       const dir = dirOf(prefix)
       expect((await readdir(path.join(dir, "gvisor-bin"))).sort()).toEqual([
         "gvisor_sentry",
@@ -163,9 +213,9 @@ describe.skipIf(!toolsAvailable)(
 
     it("is a no-op only when the installation is intact", async () => {
       const prefix = await freshPrefix()
-      expect(install(prefix, v1).status).toBe(0)
+      expectSuccess(install(prefix, v1))
       const again = install(prefix, v1)
-      expect(again.status).toBe(0)
+      expectSuccess(again)
       expect(again.out).toContain("already installed and verified")
     })
 
@@ -209,7 +259,7 @@ describe.skipIf(!toolsAvailable)(
       ]
       for (const [label, damage] of damages) {
         const prefix = await freshPrefix()
-        expect(install(prefix, v1).status).toBe(0)
+        expectSuccess(install(prefix, v1))
         await damage(dirOf(prefix))
         const refused = install(prefix, v1)
         expect(refused.status, label).not.toBe(0)
@@ -227,7 +277,7 @@ describe.skipIf(!toolsAvailable)(
 
     it("does not treat a wrong link target as installed", async () => {
       const prefix = await freshPrefix()
-      expect(install(prefix, v1).status).toBe(0)
+      expectSuccess(install(prefix, v1))
       const shim = path.join(prefix, "bin/containerd-shim-runsc-v1")
       await rm(shim)
       await symlink("/usr/bin/true", shim)
@@ -235,7 +285,7 @@ describe.skipIf(!toolsAvailable)(
       expect(refused.status).not.toBe(0)
       expect(refused.out).toContain("--force")
       expect(await readlink(shim)).toBe("/usr/bin/true")
-      expect(install(prefix, v1, V1, ["--force"]).status).toBe(0)
+      expectSuccess(install(prefix, v1, V1, ["--force"]))
       expect(await readlink(shim)).toBe(
         path.join(dirOf(prefix), "containerd-shim-runsc-v1"),
       )
@@ -243,13 +293,13 @@ describe.skipIf(!toolsAvailable)(
 
     it("re-activates an intact release directory without needing the archive", async () => {
       const prefix = await freshPrefix()
-      expect(install(prefix, v1).status).toBe(0)
+      expectSuccess(install(prefix, v1))
       await rm(path.join(prefix, "bin/runsc"))
       await rm(path.join(prefix, "bin/containerd-shim-runsc-v1"))
       const result = run(["--release", V1, "--prefix", prefix], {
         GVISOR_BASE_URL: "https://invalid.example.test/never-used",
       })
-      expect(result.status).toBe(0)
+      expectSuccess(result)
       expect(result.out).toContain("Activated the verified installation")
       expect(runVersion(prefix)).toContain(`release-${V1}`)
     })
@@ -264,6 +314,31 @@ describe.skipIf(!toolsAvailable)(
       expect(result.out).toContain(`not release-${V1}`)
       expect(await exists(dirOf(prefix))).toBe(false)
       expect(await exists(path.join(prefix, "bin/runsc"))).toBe(false)
+      expect(await stages(prefix)).toEqual([])
+    })
+
+    it("installs and re-verifies a runsc that writes its version output slowly (no SIGPIPE from a first-line reader)", async () => {
+      const prefix = await freshPrefix()
+      const archive = {
+        file: slowSecondLine,
+        sha: await sha512(slowSecondLine),
+      }
+      expectSuccess(install(prefix, archive))
+      const again = install(prefix, archive)
+      expectSuccess(again)
+      expect(again.out).toContain("already installed and verified")
+      expect(runVersion(prefix)).toContain(`release-${V1}`)
+    })
+
+    it("still refuses a runsc that prints the right release line but exits non-zero", async () => {
+      const prefix = await freshPrefix()
+      const result = install(prefix, {
+        file: failingAfterVersionLine,
+        sha: await sha512(failingAfterVersionLine),
+      })
+      expect(result.status).not.toBe(0)
+      expect(result.out).toContain("does not run")
+      expect(await exists(dirOf(prefix))).toBe(false)
       expect(await stages(prefix)).toEqual([])
     })
 
@@ -332,7 +407,7 @@ describe.skipIf(!toolsAvailable)(
       expect(await readFile(existing, "utf8")).toContain("echo old")
       expect(await exists(dirOf(prefix))).toBe(false)
 
-      expect(install(prefix, v1, V1, ["--force"]).status).toBe(0)
+      expectSuccess(install(prefix, v1, V1, ["--force"]))
       expect((await lstat(existing)).isSymbolicLink()).toBe(true)
       const kept = (await readdir(path.join(prefix, "bin"))).filter((n) =>
         n.startsWith("runsc.replaced."),
@@ -345,13 +420,13 @@ describe.skipIf(!toolsAvailable)(
 
     it("does not switch the active release without --force", async () => {
       const prefix = await freshPrefix()
-      expect(install(prefix, v1).status).toBe(0)
+      expectSuccess(install(prefix, v1))
       const other = install(prefix, v2, V2)
       expect(other.status).not.toBe(0)
       expect(other.out).toContain("--force")
       expect(await readlink(path.join(prefix, "bin/runsc"))).toContain(V1)
       expect(await exists(dirOf(prefix, V2))).toBe(false)
-      expect(install(prefix, v2, V2, ["--force"]).status).toBe(0)
+      expectSuccess(install(prefix, v2, V2, ["--force"]))
       expect(await readlink(path.join(prefix, "bin/runsc"))).toContain(V2)
       expect(runVersion(prefix)).toContain(`release-${V2}`)
       expect(await exists(dirOf(prefix, V1))).toBe(true) // the old release stays on disk
@@ -359,7 +434,7 @@ describe.skipIf(!toolsAvailable)(
 
     it("restores the previous links and removes the new directory if switching fails half-way", async () => {
       const prefix = await freshPrefix()
-      expect(install(prefix, v1).status).toBe(0)
+      expectSuccess(install(prefix, v1))
       const failed = install(prefix, v2, V2, ["--force"], {
         INSTALL_RUNSC_TEST_FAIL: "after-first-link",
       })
