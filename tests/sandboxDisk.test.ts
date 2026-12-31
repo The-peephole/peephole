@@ -1087,6 +1087,144 @@ describe("LoopbackSandboxDiskManager", () => {
       await expect(lstat(stale)).resolves.toMatchObject({})
     })
   })
+
+  describe("readAllocationReservation (read-only reading for metrics)", () => {
+    const hard = MIN_SANDBOX_DISK_LIMIT_BYTES
+    const reserve = 2 * MIN_SANDBOX_DISK_LIMIT_BYTES
+
+    it("reads an empty bundles root as real zeros and the free bytes, without creating anything", async () => {
+      await rm(bundlesRootDir, { recursive: true, force: true })
+      // a missing root is an error (unknown), not a root that gets made
+      await expect(manager(1234).readAllocationReservation()).rejects.toThrow()
+      await expect(lstat(bundlesRootDir)).rejects.toMatchObject({
+        code: "ENOENT",
+      })
+      await mkdir(bundlesRootDir, { mode: 0o700 })
+      expect(await manager(1234).readAllocationReservation()).toEqual({
+        allocations: 0,
+        reservedOutsideBytes: 0,
+        freeBytes: 1234,
+      })
+    })
+
+    it("counts owned allocations and adds up their marker reservations, following updates and destruction", async () => {
+      const disks = manager()
+      const first = await disks.createAllocation({ expectedOutsideBytes: 10 })
+      const second = await disks.createAllocation({ expectedOutsideBytes: 25 })
+      expect(await disks.readAllocationReservation()).toMatchObject({
+        allocations: 2,
+        reservedOutsideBytes: 35,
+      })
+      await disks.updateReservedOutsideBytes(first, 4)
+      expect(await disks.readAllocationReservation()).toMatchObject({
+        allocations: 2,
+        reservedOutsideBytes: 29,
+      })
+      await disks.destroyAllocation(second)
+      expect(await disks.readAllocationReservation()).toMatchObject({
+        allocations: 1,
+        reservedOutsideBytes: 4,
+      })
+    })
+
+    it("is exactly the reservation the admission rule adds: the boundary of createAllocation and hasAdmissionHeadroom moves with it", async () => {
+      const seed = manager()
+      await seed.createAllocation({ expectedOutsideBytes: 10 })
+      await seed.createAllocation({ expectedOutsideBytes: 25 })
+      const { reservedOutsideBytes } = await seed.readAllocationReservation()
+      const outside = 7
+      const required = hard + reserve + outside + reservedOutsideBytes
+      expect(await manager(required).hasAdmissionHeadroom(outside)).toBe(true)
+      expect(await manager(required - 1).hasAdmissionHeadroom(outside)).toBe(
+        false,
+      )
+      await expect(
+        manager(required - 1).createAllocation({
+          expectedOutsideBytes: outside,
+        }),
+      ).rejects.toThrow(/Insufficient host disk space/)
+      // and what it reports as free is what that rule compares against
+      expect(
+        (await manager(required).readAllocationReservation()).freeBytes,
+      ).toBe(required)
+    })
+
+    it("ignores directories that are not owned allocations (retired, in construction)", async () => {
+      const disks = manager()
+      await disks.createAllocation({ expectedOutsideBytes: 10 })
+      await mkdir(
+        path.join(bundlesRootDir, `.peephole-destroying-${"c".repeat(32)}`),
+      )
+      await mkdir(
+        path.join(
+          bundlesRootDir,
+          `.peephole-allocating-${"d".repeat(32)}-${"e".repeat(32)}`,
+        ),
+      )
+      expect(await disks.readAllocationReservation()).toMatchObject({
+        allocations: 1,
+        reservedOutsideBytes: 10,
+      })
+    })
+
+    it("changes nothing: the directory listing is identical, no lock is left, no host tool runs", async () => {
+      const disks = manager()
+      await disks.createAllocation({ expectedOutsideBytes: 10 })
+      const before = (await readdirNames(bundlesRootDir)).sort()
+      const callsBefore = tools.calls.length
+      for (let i = 0; i < 5; i += 1) await disks.readAllocationReservation()
+      expect((await readdirNames(bundlesRootDir)).sort()).toEqual(before)
+      expect(tools.calls.length).toBe(callsBefore)
+    })
+
+    it("an unreadable part is an error, never a zero: corrupt marker, bad capacity, failing statfs", async () => {
+      const disks = manager()
+      const allocation = await disks.createAllocation({
+        expectedOutsideBytes: 10,
+      })
+      await writeFile(
+        path.join(allocation.bundleDir, ".peephole-sandbox.json"),
+        "{",
+      )
+      // a marker that cannot be parsed must not be summed as 0
+      await expect(manager().readAllocationReservation()).rejects.toThrow()
+      await rm(bundlesRootDir, { recursive: true, force: true })
+      await mkdir(bundlesRootDir, { mode: 0o700 })
+      await expect(
+        manager(Number.NaN).readAllocationReservation(),
+      ).rejects.toThrow()
+      await expect(
+        manager(0, {
+          statFilesystem: async () => {
+            throw new Error("statfs failed")
+          },
+        }).readAllocationReservation(),
+      ).rejects.toThrow("statfs failed")
+    })
+
+    it("retries once for a read that raced a create or destroy, and rejects if it persists", async () => {
+      let calls = 0
+      const flaky = manager(0, {
+        statFilesystem: async () => {
+          calls += 1
+          if (calls === 1) throw new Error("raced")
+          return { bavail: 50, bsize: 2, ffree: 1 }
+        },
+      })
+      expect((await flaky.readAllocationReservation()).freeBytes).toBe(100)
+      expect(calls).toBe(2)
+      let always = 0
+      await expect(
+        manager(0, {
+          statFilesystem: async () => {
+            always += 1
+            throw new Error("persistent")
+          },
+        }).readAllocationReservation(),
+      ).rejects.toThrow("persistent")
+      expect(always).toBe(2)
+    })
+  })
 })
 
 async function readdirNames(candidate: string): Promise<string[]> {
