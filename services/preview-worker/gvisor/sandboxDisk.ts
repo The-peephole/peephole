@@ -206,6 +206,15 @@ export function isInsufficientHostDiskSpace(
   return false
 }
 
+/** What createAllocation's locked section hands back: the allocation, or the failure and what is left to remove. */
+interface AllocationOutcome {
+  readonly allocation: SandboxDiskAllocation | undefined
+  readonly error: unknown
+  /** The bundle was retired under the lock and still has to be removed (outside it). */
+  readonly retired: string | undefined
+  readonly cleanupError: unknown
+}
+
 export interface FilesystemCapacity {
   bavail: number
   bsize: number
@@ -369,82 +378,119 @@ export class LoopbackSandboxDiskManager implements SandboxDiskManager {
     await mkdir(this.bundlesRootDir, { recursive: true, mode: 0o700 })
     const bundlesRoot = await realpath(this.bundlesRootDir)
 
-    return this.withAllocationLock(async () => {
-      const existingReservations = await this.sumReservedOutsideBytes()
-      await assertFreeSpace(
-        bundlesRoot,
-        this.hardLimitBytes +
-          this.minimumHostReserveBytes +
-          options.expectedOutsideBytes +
-          existingReservations,
-        this.statFilesystem,
-      )
-
-      const allocationId = randomBytes(16).toString("hex")
-      const bundleDir = path.join(bundlesRoot, `peephole-${allocationId}`)
-      const allocation = allocationFor(bundleDir, allocationId)
-      const temporaryDir = path.join(
-        bundlesRoot,
-        `.peephole-allocating-${allocationId}-${randomBytes(16).toString("hex")}`,
-      )
-      let temporaryCreated = false
-      let published = false
-
-      try {
-        await mkdir(temporaryDir, { mode: 0o700 })
-        temporaryCreated = true
-        await writeDurableFile(
-          path.join(temporaryDir, MARKER_NAME),
-          `${JSON.stringify(toMarker(allocation, options.expectedOutsideBytes), null, 2)}\n`,
-        )
-        await this.syncDirectory(temporaryDir)
-        if (await pathExists(bundleDir)) {
-          throw new Error(
-            "Final sandbox allocation path already exists; refusing to replace it.",
-          )
-        }
-        await rename(temporaryDir, bundleDir)
-        published = true
-        await this.syncDirectory(bundlesRoot)
-
-        // No loop, mount, image, or other host resource may be created before
-        // the valid marker-bearing directory is atomically published.
-        const image = await open(allocation.imagePath, "wx", 0o600)
-        await image.close()
-        await this.run(this.fallocate, [
-          "--length",
-          String(this.hardLimitBytes),
-          allocation.imagePath,
-        ])
+    const outcome = await this.withAllocationLock(
+      async (): Promise<AllocationOutcome> => {
+        const existingReservations = await this.sumReservedOutsideBytes()
         await assertFreeSpace(
           bundlesRoot,
-          this.minimumHostReserveBytes +
+          this.hardLimitBytes +
+            this.minimumHostReserveBytes +
             options.expectedOutsideBytes +
             existingReservations,
           this.statFilesystem,
         )
-      } catch (error) {
+
+        const allocationId = randomBytes(16).toString("hex")
+        const bundleDir = path.join(bundlesRoot, `peephole-${allocationId}`)
+        const allocation = allocationFor(bundleDir, allocationId)
+        const temporaryDir = path.join(
+          bundlesRoot,
+          `.peephole-allocating-${allocationId}-${randomBytes(16).toString("hex")}`,
+        )
+        let temporaryCreated = false
+        let published = false
+
         try {
-          if (published) {
-            await this.destroyAllocation(allocation)
-          } else if (temporaryCreated) {
-            await this.removeTransactionalTemporaryDirectory(
-              bundlesRoot,
-              temporaryDir,
+          await mkdir(temporaryDir, { mode: 0o700 })
+          temporaryCreated = true
+          await writeDurableFile(
+            path.join(temporaryDir, MARKER_NAME),
+            `${JSON.stringify(toMarker(allocation, options.expectedOutsideBytes), null, 2)}\n`,
+          )
+          await this.syncDirectory(temporaryDir)
+          if (await pathExists(bundleDir)) {
+            throw new Error(
+              "Final sandbox allocation path already exists; refusing to replace it.",
             )
           }
-        } catch (cleanupError) {
-          throw new AggregateError(
-            [error, cleanupError],
-            "Sandbox disk allocation failed and its new bundle could not be removed.",
-            { cause: cleanupError },
-          )
-        }
-        throw error
-      }
+          await rename(temporaryDir, bundleDir)
+          published = true
+          await this.syncDirectory(bundlesRoot)
 
-      return allocation
-    })
+          // No loop, mount, image, or other host resource may be created before
+          // the valid marker-bearing directory is atomically published.
+          const image = await open(allocation.imagePath, "wx", 0o600)
+          await image.close()
+          await this.run(this.fallocate, [
+            "--length",
+            String(this.hardLimitBytes),
+            allocation.imagePath,
+          ])
+          await assertFreeSpace(
+            bundlesRoot,
+            this.minimumHostReserveBytes +
+              options.expectedOutsideBytes +
+              existingReservations,
+            this.statFilesystem,
+          )
+        } catch (error) {
+          // This action holds the allocation lock, which is not re-entrant:
+          // destroyAllocation() would wait for it for ALLOCATION_LOCK_TIMEOUT_MS
+          // and then fail. The part of the removal that needs the lock (proving
+          // ownership and unmounting nothing, then retiring the bundle by rename,
+          // which is also what releases its reservation) therefore runs here with
+          // the lock already held; the slow recursive removal runs after the
+          // lock is released, exactly as in destroyAllocation().
+          let retired: string | undefined
+          let cleanupError: unknown
+          try {
+            if (published) {
+              const owned = await this.requireOwnedAllocation(
+                allocation.bundleDir,
+              )
+              assertSameAllocation(owned, allocation)
+              await this.cleanupWorkspace(owned)
+              retired = await this.retireUnderLock(owned)
+            } else if (temporaryCreated) {
+              await this.removeTransactionalTemporaryDirectory(
+                bundlesRoot,
+                temporaryDir,
+              )
+            }
+          } catch (error) {
+            cleanupError = error
+          }
+          return { allocation: undefined, error, retired, cleanupError }
+        }
+
+        return {
+          allocation,
+          error: undefined,
+          retired: undefined,
+          cleanupError: undefined,
+        }
+      },
+    )
+    if (outcome.allocation) return outcome.allocation
+
+    // The lock is free again: remove the retired bundle (slow) outside it.
+    let removalError: unknown
+    if (outcome.retired !== undefined) {
+      try {
+        await this.removeRetiredBundle(outcome.retired, bundlesRoot)
+      } catch (error) {
+        removalError = error
+      }
+    }
+    const cleanupFailure = outcome.cleanupError ?? removalError
+    if (cleanupFailure !== undefined) {
+      throw new AggregateError(
+        [outcome.error, cleanupFailure],
+        "Sandbox disk allocation failed and its new bundle could not be removed.",
+        { cause: cleanupFailure },
+      )
+    }
+    throw outcome.error
   }
 
   async getBundlesRootDir(): Promise<string> {
@@ -643,29 +689,52 @@ export class LoopbackSandboxDiskManager implements SandboxDiskManager {
     // half-deleted bundle, and a second destroyer of the same bundle fails here
     // instead of releasing it twice. A real I/O error is still an error.
     const root = path.dirname(owned.bundleDir)
+    const retired = await this.withAllocationLock(() =>
+      this.retireUnderLock(owned),
+    )
+    await this.removeRetiredBundle(retired, root)
+  }
+
+  /**
+   * Takes a bundle out of the owned set by one rename. The caller MUST hold the
+   * allocation lock (which is not re-entrant): destroyAllocation() takes it
+   * around this call, createAllocation()'s failure path already holds it. Every
+   * ownership proof, the retired-name collision check and the in-flight
+   * registration are here, so both callers have exactly the same guarantees.
+   * Returns the retired path; removing it is removeRetiredBundle()'s job, done
+   * after the lock is released.
+   */
+  private async retireUnderLock(owned: SandboxDiskAllocation): Promise<string> {
+    const root = path.dirname(owned.bundleDir)
     const retired = path.join(
       root,
       `.peephole-destroying-${owned.allocationId}`,
     )
-    await this.withAllocationLock(async () => {
-      const current = await this.requireOwnedAllocation(owned.bundleDir)
-      assertSameAllocation(current, owned)
-      if (await pathExists(retired)) {
-        throw new Error(
-          "Retired allocation path already exists; refusing to replace it.",
-        )
-      }
-      // Registered before the lock is released, so the periodic sweep never
-      // races this destroyer's own removal of the same directory.
-      this.retiredInFlight.add(retired)
-      try {
-        await rename(owned.bundleDir, retired)
-        await this.syncDirectory(root)
-      } catch (error) {
-        this.retiredInFlight.delete(retired)
-        throw error
-      }
-    })
+    const current = await this.requireOwnedAllocation(owned.bundleDir)
+    assertSameAllocation(current, owned)
+    if (await pathExists(retired)) {
+      throw new Error(
+        "Retired allocation path already exists; refusing to replace it.",
+      )
+    }
+    // Registered before the lock is released, so the periodic sweep never
+    // races this destroyer's own removal of the same directory.
+    this.retiredInFlight.add(retired)
+    try {
+      await rename(owned.bundleDir, retired)
+      await this.syncDirectory(root)
+    } catch (error) {
+      this.retiredInFlight.delete(retired)
+      throw error
+    }
+    return retired
+  }
+
+  /** The slow recursive removal of a retired bundle; never called with the lock held. */
+  private async removeRetiredBundle(
+    retired: string,
+    root: string,
+  ): Promise<void> {
     try {
       await this.removeDirectory(retired)
       await this.syncDirectory(root)
