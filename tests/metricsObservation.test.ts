@@ -1,9 +1,11 @@
+import { createHash } from "node:crypto"
 import net from "node:net"
 import { afterEach, describe, expect, it } from "vitest"
 
 import { composeMetricsRuntime } from "../services/observability/metricsRuntime"
 import { createWorkerMetrics } from "../services/preview-worker/workerMetrics"
 import {
+  apiPortEvidence,
   classifyApiPortNoExposition,
   classifyBinding,
   classifyCounterProgress,
@@ -187,7 +189,7 @@ describe("against the real metrics listener", () => {
       })
       expect(inspected.observation).toMatchObject({
         verdict: "PASS",
-        detail: { families: 20, samples: 353 },
+        detail: { families: 39, samples: 362 },
       })
       values.push(inspected.facts?.scrapes ?? null)
     }
@@ -303,5 +305,61 @@ describe("API port: no exposition, judged on content", () => {
     expect(classifyApiPortNoExposition(null, unauth).verdict).toBe(
       "INCONCLUSIVE",
     )
+  })
+})
+
+describe("API port evidence with digests", () => {
+  const json = "application/json; charset=utf-8"
+  const body = '{"error":{"code":"UNAUTHORIZED"}}'
+  const sha = (text: string) => createHash("sha256").update(text).digest("hex")
+  it("records status, content-type class and sha-256 digests of both bodies, never the bodies", () => {
+    const response = { status: 401, contentType: json, body }
+    const observation = apiPortEvidence(response, { ...response })
+    expect(observation.verdict).toBe("PASS")
+    expect(observation.detail).toMatchObject({
+      status: 401,
+      otherStatus: 401,
+      jsonContentType: true,
+    })
+    expect(observation.digests).toEqual({
+      metricsBody: sha(body),
+      unregisteredBody: sha(body),
+    })
+    const line = formatObservation({
+      mode: "on",
+      check: "ON_API_PORT_UNAUTHENTICATED",
+      sourceSha: "a".repeat(40),
+      observation,
+    })
+    expect(line).toContain(sha(body))
+    expect(line).not.toContain("UNAUTHORIZED")
+  })
+  it("a different body is a failure whose digests differ", () => {
+    const a = { status: 401, contentType: json, body }
+    const b = { status: 401, contentType: json, body: '{"other":1}' }
+    const observation = apiPortEvidence(a, b)
+    expect(observation.verdict).toBe("FAIL")
+    expect(observation.digests?.metricsBody).not.toBe(
+      observation.digests?.unregisteredBody,
+    )
+  })
+  it("refuses a digest that is not a sha-256", () => {
+    expect(() =>
+      formatObservation({
+        mode: "on",
+        check: "C",
+        sourceSha: "a".repeat(40),
+        observation: {
+          verdict: "PASS",
+          code: "OK",
+          digests: { x: "not-a-digest" },
+        },
+      }),
+    ).toThrow()
+  })
+  it("nothing back is inconclusive", () => {
+    expect(
+      apiPortEvidence(null, { status: 401, contentType: json, body }).verdict,
+    ).toBe("INCONCLUSIVE")
   })
 })

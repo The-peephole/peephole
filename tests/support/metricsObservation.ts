@@ -10,6 +10,7 @@
  * tests/metricsObservation.test.ts; the I/O helpers are exercised against the
  * real metrics listener there and on the real host by the harness.
  */
+import { createHash } from "node:crypto"
 import { request as httpRequest } from "node:http"
 import net from "node:net"
 import os from "node:os"
@@ -23,6 +24,8 @@ export interface Observation {
   verdict: ObservationVerdict
   code: string
   detail?: Record<string, number | boolean>
+  /** SHA-256 hex digests of response bodies (never the bodies). */
+  digests?: Record<string, string>
 }
 const pass = (
   code: string,
@@ -58,10 +61,17 @@ export function formatObservation(input: {
   if (!/^[0-9a-f]{40}$/.test(sourceSha)) throw new Error("bad sha")
   const detail: Record<string, number | boolean> = {}
   for (const [key, value] of Object.entries(observation.detail ?? {})) {
-    if (!/^[a-zA-Z0-9]{1,40}$/.test(key)) throw new Error("bad detail key")
+    if (!/^[a-zA-Z0-9_]{1,40}$/.test(key)) throw new Error("bad detail key")
     if (typeof value !== "number" && typeof value !== "boolean")
       throw new Error("detail values are numbers or booleans")
     detail[key] = value
+  }
+  const digests: Record<string, string> = {}
+  for (const [key, value] of Object.entries(observation.digests ?? {})) {
+    if (!/^[a-zA-Z0-9]{1,40}$/.test(key)) throw new Error("bad digest key")
+    if (!/^[0-9a-f]{64}$/.test(value))
+      throw new Error("digests are sha-256 hex")
+    digests[key] = value
   }
   return JSON.stringify({
     schema: OBSERVATION_SCHEMA,
@@ -71,6 +81,7 @@ export function formatObservation(input: {
     code: observation.code,
     sourceSha,
     ...(Object.keys(detail).length > 0 ? { detail } : {}),
+    ...(Object.keys(digests).length > 0 ? { digests } : {}),
   })
 }
 
@@ -199,7 +210,12 @@ export interface RawResponse {
 
 export function rawGet(
   port: number,
-  options: { path?: string; host?: string; method?: string } = {},
+  options: {
+    path?: string
+    host?: string
+    method?: string
+    authorization?: string
+  } = {},
   timeoutMs = 3_000,
 ): Promise<RawResponse | null> {
   return new Promise((resolve) => {
@@ -219,6 +235,9 @@ export function rawGet(
         headers: {
           connection: "close",
           ...(options.host !== undefined ? { host: options.host } : {}),
+          ...(options.authorization !== undefined
+            ? { authorization: options.authorization }
+            : {}),
         },
       },
       (response) => {
@@ -252,9 +271,16 @@ export interface ExpositionFacts {
 }
 
 const EXPOSITION_TYPE = "text/plain; version=0.0.4; charset=utf-8"
-/** M3 catalogue: 12 worker families + 4 own + 4 HTTP/admission families, 353 series. */
-const EXPECTED_SAMPLES = 353
-const EXPECTED_FAMILIES = 20
+/**
+ * M4 catalogue: 39 families (12 worker, 4 own, 4 HTTP/admission, 19 collector
+ * and state). Samples: counters and event-recorded series are always present
+ * (362 with no collector value yet: 151 worker + 4 own + 198 HTTP and admission
+ * + 9 collector run counters); gauges the collectors have not set (or that are
+ * stale) are omitted, never zero, up to the 423 of the full catalogue.
+ */
+const EXPECTED_FAMILIES = 39
+const MIN_SAMPLES = 362
+const MAX_SAMPLES = 423
 
 /** Judges the text with the strict parser, never with the formatter's own view. */
 export function inspectExposition(
@@ -289,7 +315,11 @@ export function inspectExposition(
     families.find((f) => f.name === "peephole_build_info")?.samples[0]?.labels
       .version ?? null
   const hasWorkerFamilies =
-    families.filter((f) => f.name.startsWith("peephole_worker_")).length === 12
+    families.filter(
+      (f) =>
+        f.name.startsWith("peephole_worker_") &&
+        f.name !== "peephole_worker_loops",
+    ).length === 12
   const facts: ExpositionFacts = {
     families: families.length,
     samples,
@@ -298,7 +328,11 @@ export function inspectExposition(
     hasWorkerFamilies,
   }
   const detail = { families: families.length, samples }
-  if (families.length !== EXPECTED_FAMILIES || samples !== EXPECTED_SAMPLES)
+  if (
+    families.length !== EXPECTED_FAMILIES ||
+    samples < MIN_SAMPLES ||
+    samples > MAX_SAMPLES
+  )
     return { observation: fail("SCRAPE_SERIES_COUNT", detail), facts }
   if (!hasWorkerFamilies)
     return {
@@ -379,4 +413,34 @@ export function classifyApiPortNoExposition(
         identicalBody: true,
       })
     : fail("API_PORT_UNEXPECTED_STATUS", { status: metrics.status })
+}
+
+/**
+ * The API port's answer to /metrics against its answer to an unregistered path,
+ * for one authentication condition, with status, content-type class and body
+ * digests as evidence (the first real run kept no body). Judged by
+ * classifyApiPortNoExposition; the digests are recorded, equality is required.
+ */
+export function apiPortEvidence(
+  metrics: RawResponse | null,
+  unregistered: RawResponse | null,
+): Observation {
+  const verdict = classifyApiPortNoExposition(metrics, unregistered)
+  if (metrics === null || unregistered === null) return verdict
+  const sha = (text: string): string =>
+    createHash("sha256").update(text).digest("hex")
+  return {
+    ...verdict,
+    detail: {
+      ...(verdict.detail ?? {}),
+      status: metrics.status,
+      otherStatus: unregistered.status,
+      jsonContentType: /application\/json/i.test(metrics.contentType ?? ""),
+      bodyBytes: Buffer.byteLength(metrics.body),
+    },
+    digests: {
+      metricsBody: sha(metrics.body),
+      unregisteredBody: sha(unregistered.body),
+    },
+  }
 }

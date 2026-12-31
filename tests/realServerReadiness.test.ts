@@ -68,7 +68,7 @@ import {
   type UnverifiedChild,
 } from "./support/serverCrashHarness"
 import {
-  classifyApiPortNoExposition,
+  apiPortEvidence,
   classifyBinding,
   classifyCounterProgress,
   classifyNoListener,
@@ -85,6 +85,23 @@ import {
   readMetricsMode,
   type Observation,
 } from "./support/metricsObservation"
+import {
+  RSS_TOLERANCE_ABSOLUTE_BYTES,
+  RSS_TOLERANCE_FRACTION,
+  classifyCollectorSessions,
+  classifyCollectorsFresh,
+  classifyEmptyDatabaseZeros,
+  classifyOutageDuring,
+  classifyOutageRecovery,
+  classifyOutageSafety,
+  classifyProcessResources,
+  classifyReadinessMirror,
+  classifyWorkerLoops,
+  parseSeries,
+  sampleFromExposition,
+  type OutageSample,
+} from "./support/metricsM4Observation"
+import { PreviewSessionIssuer } from "../services/preview-api/previewSession"
 import {
   childPathWith,
   classifyDiskCondition,
@@ -419,9 +436,29 @@ describe.skipIf(!realServerReadinessEnabled(process.env))(
           } catch {
             observation = { verdict: "INCONCLUSIVE", code: "OBSERVATION_ERROR" }
           }
-          process.stdout.write(
-            `${formatObservation({ mode: metricsMode, check, sourceSha, observation })}\n`,
-          )
+          // a line that cannot be formatted must never end the run: the observation is
+          // recorded as inconclusive with a fixed code instead
+          let line: string
+          try {
+            line = formatObservation({
+              mode: metricsMode,
+              check,
+              sourceSha,
+              observation,
+            })
+          } catch {
+            observation = {
+              verdict: "INCONCLUSIVE",
+              code: "OBSERVATION_FORMAT_ERROR",
+            }
+            line = formatObservation({
+              mode: metricsMode,
+              check,
+              sourceSha,
+              observation,
+            })
+          }
+          process.stdout.write(`${line}\n`)
           return observation
         }
         const listeners = async () => {
@@ -526,13 +563,197 @@ describe.skipIf(!realServerReadinessEnabled(process.env))(
               "ON_POST_405",
             ),
           )
-          await observe("ON_API_PORT_NO_METRICS", async () =>
-            classifyApiPortNoExposition(
+          // M2 follow-up: the API port's answer to /metrics, as status, content type class and body digests,
+          // against the answer to an unregistered path, without and with a valid test session
+          await observe("ON_API_PORT_UNAUTHENTICATED", async () =>
+            apiPortEvidence(
               await rawGet(ports.api, { path: "/metrics" }),
               await rawGet(ports.api, { path: "/v1/not-a-registered-route" }),
             ),
           )
+          await observe("ON_API_PORT_AUTHENTICATED", async () => {
+            const token = (
+              await new PreviewSessionIssuer(
+                secrets.sessionSigningSecret,
+              ).issue("m4-verification")
+            ).token
+            const authorization = `Bearer ${token}`
+            return apiPortEvidence(
+              await rawGet(ports.api, { path: "/metrics", authorization }),
+              await rawGet(ports.api, {
+                path: "/v1/not-a-registered-route",
+                authorization,
+              }),
+            )
+          })
           await scrapeSeries("ON_IDLE", 4)
+          await observeM4Idle(server)
+        }
+        const spawnTimes = new WeakMap<OwnedServer, number>()
+        // ----------------------------------------------------------- M4 observations
+        const COLLECTOR_SESSION_SQL =
+          "SELECT count(*) AS n FROM pg_stat_activity WHERE application_name = 'peephole_metrics' AND pid <> pg_backend_pid()"
+        const collectorSessions = async (): Promise<number | null> => {
+          try {
+            const r = await database?.query<{ n: string }>(
+              COLLECTOR_SESSION_SQL,
+            )
+            return r ? Number(r.rows[0]?.n) : null
+          } catch {
+            return null
+          }
+        }
+        const idleInTransaction = async (): Promise<number | null> => {
+          try {
+            const r = await database?.query<{ n: string }>(
+              "SELECT count(*) AS n FROM pg_stat_activity WHERE datname = current_database() AND state LIKE 'idle in transaction%' AND pid <> pg_backend_pid()",
+            )
+            return r ? Number(r.rows[0]?.n) : null
+          } catch {
+            return null
+          }
+        }
+        const procRssBytes = async (
+          server: OwnedServer,
+        ): Promise<number | null> => {
+          try {
+            const status = await readFile(
+              `/proc/${String(server.child.pid)}/status`,
+              "utf8",
+            )
+            const match = /^VmRSS:\s+(\d+) kB$/m.exec(status)
+            return match ? Number(match[1]) * 1024 : null
+          } catch {
+            return null
+          }
+        }
+        const scrapeSeries1 = async () => {
+          const response = await rawGet(metricsPort)
+          return response?.status === 200 ? parseSeries(response.body) : null
+        }
+        const runsOf = (
+          series: ReadonlyMap<string, number> | null,
+          collector: string,
+        ) =>
+          series?.get(
+            `peephole_collector_runs_total{collector="${collector}",result="ok"}`,
+          ) ?? 0
+        /** Polls /readyz as an orchestrator would, and waits for one more readiness collection, sampling collector sessions. */
+        const settleReadiness = async (
+          waitMs: number,
+          sessions: Array<number | null>,
+        ): Promise<void> => {
+          const before = runsOf(await scrapeSeries1(), "readiness")
+          const deadline = Date.now() + waitMs
+          while (Date.now() < deadline) {
+            await probe("/readyz")
+            sessions.push(await collectorSessions())
+            if (runsOf(await scrapeSeries1(), "readiness") > before) break
+            await sleep(250)
+          }
+        }
+        const observeM4Idle = async (server: OwnedServer): Promise<void> => {
+          const sessions: Array<number | null> = []
+          await settleReadiness(45_000, sessions)
+          const rssBefore = await procRssBytes(server)
+          const response = await rawGet(metricsPort)
+          const rssAfter = await procRssBytes(server)
+          const series =
+            response?.status === 200 ? parseSeries(response.body) : null
+          const sinceSpawn =
+            (Date.now() - (spawnTimes.get(server) ?? Date.now())) / 1000
+          const need = async (
+            check: string,
+            read: (s: NonNullable<typeof series>) => Observation,
+          ) =>
+            observe(check, async () =>
+              series === null
+                ? { verdict: "INCONCLUSIVE", code: "M4_SCRAPE_UNAVAILABLE" }
+                : read(series),
+            )
+          await need("M4_COLLECTORS_FRESH", (s) =>
+            classifyCollectorsFresh(s, Date.now() / 1000),
+          )
+          await need("M4_EMPTY_DB_REAL_ZEROS", (s) =>
+            classifyEmptyDatabaseZeros(s),
+          )
+          await need("M4_WORKER_LOOPS", (s) => classifyWorkerLoops(s))
+          await need("M4_PROCESS_RESOURCES", (s) =>
+            rssBefore === null || rssAfter === null
+              ? { verdict: "INCONCLUSIVE", code: "M4_PROC_RSS_UNREADABLE" }
+              : classifyProcessResources(s, {
+                  rssBeforeBytes: rssBefore,
+                  rssAfterBytes: rssAfter,
+                  secondsSinceSpawn: sinceSpawn,
+                }),
+          )
+          await need("M4_READINESS_MIRROR", (s) =>
+            classifyReadinessMirror(s, {
+              database: 1,
+              disk: 1,
+              "workers.static": 1,
+              "workers.backend": 1,
+              "workers.fullstack": 1,
+              maintenance: 1,
+            }),
+          )
+          await observe("M4_COLLECTOR_SESSIONS", async () =>
+            classifyCollectorSessions(
+              sessions.map(
+                (collectorSessions) => ({ collectorSessions }) as OutageSample,
+              ),
+            ),
+          )
+          await observe("M4_TOLERANCES_DECLARED", async () => ({
+            verdict: "PASS",
+            code: "M4_TOLERANCES_DECLARED",
+            detail: {
+              rssFractionPercent: RSS_TOLERANCE_FRACTION * 100,
+              rssAbsoluteMiB: RSS_TOLERANCE_ABSOLUTE_BYTES / 1048576,
+            },
+          }))
+        }
+        const observeM4R2 = async (server: OwnedServer): Promise<void> => {
+          const sessions: Array<number | null> = []
+          await settleReadiness(45_000, sessions)
+          const series = await scrapeSeries1()
+          await observe("R2_M4_READINESS_MIRROR_DISK_FAILING", async () =>
+            series === null
+              ? { verdict: "INCONCLUSIVE", code: "M4_SCRAPE_UNAVAILABLE" }
+              : classifyReadinessMirror(series, {
+                  database: 1,
+                  disk: 0,
+                  "workers.static": 1,
+                  "workers.backend": 1,
+                  "workers.fullstack": 1,
+                  maintenance: 1,
+                }),
+          )
+          await observe("R2_M4_COLLECTORS_FRESH", async () =>
+            series === null
+              ? { verdict: "INCONCLUSIVE", code: "M4_SCRAPE_UNAVAILABLE" }
+              : classifyCollectorsFresh(series, Date.now() / 1000),
+          )
+          void server
+        }
+        const observeDbSessionsGone = async (check: string): Promise<void> => {
+          await observe(check, async () => {
+            const collector = await collectorSessions()
+            const idle = await idleInTransaction()
+            if (collector === null || idle === null)
+              return { verdict: "INCONCLUSIVE", code: "SESSIONS_UNREADABLE" }
+            return collector === 0 && idle === 0
+              ? {
+                  verdict: "PASS",
+                  code: "NO_COLLECTOR_OR_IDLE_TRANSACTION_SESSIONS",
+                  detail: { collector, idle },
+                }
+              : {
+                  verdict: "FAIL",
+                  code: "SESSIONS_REMAIN",
+                  detail: { collector, idle },
+                }
+          })
         }
         const observePortReclaimed = async (check: string): Promise<void> => {
           await observe(check, async () => {
@@ -557,6 +778,7 @@ describe.skipIf(!realServerReadinessEnabled(process.env))(
         ): Promise<OwnedServer | null> => {
           const nonce = newServerNonce()
           nonces.push(nonce)
+          const spawnStartedAt = Date.now()
           const result = await spawnOwnedServer({
             repository: process.cwd(),
             entry: ENTRY,
@@ -576,6 +798,7 @@ describe.skipIf(!realServerReadinessEnabled(process.env))(
             return null
           }
           servers.push(result.server)
+          spawnTimes.set(result.server, spawnStartedAt)
           return result.server
         }
         const awaitListening = async (
@@ -599,6 +822,236 @@ describe.skipIf(!realServerReadinessEnabled(process.env))(
           return "TIMEOUT"
         }
         const probe = (endpoint: string) => probeEndpoint(ports.api, endpoint)
+
+        const runDbOutage = async (): Promise<void> => {
+          const cluster = process.env.PEEPHOLE_B2_PGTEST_CLUSTER
+          const url = new URL(databaseUrl)
+          const allowed = {
+            database: decodeURIComponent(url.pathname.slice(1)),
+            role: decodeURIComponent(url.username),
+          }
+          // exactly the approved cluster: name, host and port
+          if (
+            cluster !== "18 pgtest" ||
+            url.hostname !== "127.0.0.1" ||
+            url.port !== "5434"
+          )
+            return void (await observe("OUTAGE_PRECONDITION", async () => ({
+              verdict: "INCONCLUSIVE",
+              code: "OUTAGE_CLUSTER_NOT_THE_APPROVED_ONE",
+            })))
+          const clusterSessions = async () =>
+            (
+              await database!.query<{
+                datname: string | null
+                usename: string | null
+                application_name: string | null
+                backend_type: string
+                pid: number
+              }>(
+                "SELECT datname, usename, application_name, backend_type, pid FROM pg_stat_activity",
+              )
+            ).rows
+          const safe = await observe("OUTAGE_SAFETY_BEFORE_START", async () =>
+            classifyOutageSafety(await clusterSessions(), allowed),
+          )
+          if (safe?.verdict !== "PASS") return
+          const server = await start(metricsEnv)
+          if (server === null) return
+          if ((await awaitListening(server)) !== "LISTENING") {
+            await observe("OUTAGE_SERVER", async () => ({
+              verdict: "FAIL",
+              code: "SERVER_DID_NOT_START",
+            }))
+            await stopServer(server)
+            return
+          }
+          const idle = await idleEntryCounts()
+          const alive = () =>
+            server.child.exitCode === null && server.child.signalCode === null
+          const sampleNow = async (t: number): Promise<OutageSample> => {
+            const response = await rawGet(metricsPort)
+            const health = await probe("/healthz")
+            const ready = await probe("/readyz")
+            return sampleFromExposition(
+              response?.status === 200 ? response.body : null,
+              {
+                t,
+                healthzStatus: health.kind === "http" ? health.status : null,
+                readyzStatus: ready.kind === "http" ? ready.status : null,
+                collectorSessions: await collectorSessions().catch(() => null),
+              },
+            )
+          }
+          // a healthy baseline: the shared collector has succeeded and its value is served
+          let baseline: OutageSample | undefined
+          for (let i = 0; i < 80 && baseline === undefined; i += 1) {
+            const candidate = await sampleNow(-1)
+            if (
+              (candidate.sharedOk ?? 0) >= 2 &&
+              candidate.sharedLastOk === 1 &&
+              candidate.cacheEntriesPresent
+            )
+              baseline = candidate
+            else await sleep(1_000)
+          }
+          await observe("OUTAGE_BASELINE", async () =>
+            baseline === undefined
+              ? { verdict: "FAIL", code: "OUTAGE_NO_HEALTHY_BASELINE" }
+              : {
+                  verdict: "PASS",
+                  code: "OUTAGE_HEALTHY_BASELINE",
+                  detail: { sharedOk: baseline.sharedOk ?? -1 },
+                },
+          )
+          if (baseline === undefined) {
+            await stopServer(server)
+            return
+          }
+          const again = await observe(
+            "OUTAGE_SAFETY_JUST_BEFORE_STOP",
+            async () => classifyOutageSafety(await clusterSessions(), allowed),
+          )
+          if (again?.verdict !== "PASS") {
+            await stopServer(server)
+            return
+          }
+          const runCluster = (action: "stop" | "start") =>
+            new Promise<{ ok: boolean; seconds: number }>((resolve) => {
+              const begun = Date.now()
+              execFile(
+                "pg_ctlcluster",
+                action === "stop"
+                  ? ["18", "pgtest", "stop", "-m", "fast"]
+                  : ["18", "pgtest", "start"],
+                { timeout: 90_000 },
+                (error) =>
+                  resolve({
+                    ok: error === null,
+                    seconds: (Date.now() - begun) / 1000,
+                  }),
+              )
+            })
+          const stoppedAt = Date.now()
+          const stopped = await runCluster("stop")
+          await observe("OUTAGE_DATABASE_STOPPED", async () => ({
+            verdict: stopped.ok ? "PASS" : "FAIL",
+            code: stopped.ok ? "PGTEST_STOPPED" : "PGTEST_STOP_FAILED",
+            detail: { seconds: Math.round(stopped.seconds) },
+          }))
+          const samples: OutageSample[] = []
+          let serverGone = false
+          if (stopped.ok) {
+            const outageEnd = stoppedAt + 100_000
+            while (Date.now() < outageEnd) {
+              if (!alive()) {
+                serverGone = true
+                break
+              }
+              samples.push(await sampleNow((Date.now() - stoppedAt) / 1000))
+              await sleep(4_000)
+            }
+          }
+          await observe("OUTAGE_SERVER_STAYED_UP", async () => ({
+            verdict: serverGone ? "FAIL" : "PASS",
+            code: serverGone
+              ? "SERVER_EXITED_DURING_OUTAGE"
+              : "SERVER_STAYED_UP_DURING_OUTAGE",
+            detail: { samples: samples.length },
+          }))
+          const startedAt = Date.now()
+          const restarted = await runCluster("start")
+          let dbBackAfter = -1
+          for (let i = 0; i < 60 && restarted.ok; i += 1) {
+            try {
+              await database!.query("SELECT 1")
+              dbBackAfter = (Date.now() - startedAt) / 1000
+              break
+            } catch {
+              await sleep(1_000)
+            }
+          }
+          await observe("OUTAGE_DATABASE_RESTARTED", async () => ({
+            verdict: restarted.ok && dbBackAfter >= 0 ? "PASS" : "FAIL",
+            code:
+              restarted.ok && dbBackAfter >= 0
+                ? "PGTEST_RESTARTED"
+                : "PGTEST_RESTART_FAILED",
+            detail: {
+              startSeconds: Math.round(restarted.seconds),
+              acceptingAfterSeconds: Math.round(dbBackAfter),
+            },
+          }))
+          for (const result of classifyOutageDuring(samples))
+            await observe(
+              `OUTAGE_${result.code}`.slice(0, 64),
+              async () => result,
+            )
+          await observe("OUTAGE_COLLECTOR_SESSIONS", async () =>
+            classifyCollectorSessions(samples),
+          )
+          // recovery: the shared collector succeeds again and its values and age return
+          let last: OutageSample | undefined
+          const readyzAfterStart: number[] = []
+          const recoverFrom = Date.now()
+          for (let i = 0; i < 40 && alive(); i += 1) {
+            const candidate = await sampleNow((Date.now() - stoppedAt) / 1000)
+            samples.push(candidate)
+            if (candidate.readyzStatus === 200 && readyzAfterStart.length === 0)
+              readyzAfterStart.push((Date.now() - startedAt) / 1000)
+            last = candidate
+            if (
+              (candidate.sharedOk ?? 0) > (baseline.sharedOk ?? 0) &&
+              candidate.sharedLastOk === 1 &&
+              candidate.cacheEntriesPresent
+            )
+              break
+            await sleep(3_000)
+          }
+          const downSample =
+            [...samples]
+              .reverse()
+              .find((x) => x.t >= 0 && x.cacheEntriesPresent === false) ??
+            samples[samples.length - 1]
+          if (last !== undefined && downSample !== undefined)
+            for (const result of classifyOutageRecovery(
+              { ...downSample, sharedOk: baseline.sharedOk },
+              last,
+            ))
+              await observe(
+                `OUTAGE_${result.code}`.slice(0, 64),
+                async () => result,
+              )
+          await observe("OUTAGE_RECOVERY_TIMING", async () => ({
+            verdict: "PASS",
+            code: "OUTAGE_RECOVERY_TIMING_RECORDED",
+            detail: {
+              collectorBackAfterSeconds: Math.round(
+                (Date.now() - recoverFrom) / 1000,
+              ),
+              readyzOkAfterDatabaseStartSeconds:
+                readyzAfterStart[0] === undefined
+                  ? -1
+                  : Math.round(readyzAfterStart[0]),
+              outageSeconds: Math.round((startedAt - stoppedAt) / 1000),
+            },
+          }))
+          const stoppedServer = await stopServer(server)
+          const residue = await auditResidue(idle)
+          await observe("OUTAGE_CLEANUP", async () => {
+            const result = classifyCleanup("R2", {
+              stopVerified: stoppedServer.verified,
+              exit: stoppedServer.exit,
+              residue,
+            })
+            return {
+              verdict: result.verdict,
+              code: result.code.replace("R2_", "OUTAGE_"),
+            }
+          })
+          await observeDbSessionsGone("AFTER_OUTAGE_SIGTERM_DB_SESSIONS_GONE")
+          await observePortReclaimed("AFTER_OUTAGE_SIGTERM_PORT_RECLAIMED")
+        }
 
         // ------------------------------------------------------- R0: start + healthz
         const serverA = await start(metricsEnv)
@@ -695,6 +1148,7 @@ describe.skipIf(!realServerReadinessEnabled(process.env))(
           ...residue,
         })
         await observePortReclaimed("AFTER_SIGTERM_R3_PORT_RECLAIMED")
+        await observeDbSessionsGone("AFTER_SIGTERM_R3_DB_SESSIONS_GONE")
 
         // ------------------------------- R2: not ready by disk headroom, no disk filled
         const freeBytes = async () => {
@@ -784,6 +1238,7 @@ describe.skipIf(!realServerReadinessEnabled(process.env))(
             classifyBinding(await listeners(), metricsPort),
           )
           await scrapeSeries("R2_ON", 3)
+          await observeM4R2(serverB)
           // the 503 contract holds while the endpoint is being scraped
           await observe("R2_ON_READYZ_STILL_503", async () => {
             const outcome = await probe("/readyz")
@@ -830,6 +1285,7 @@ describe.skipIf(!realServerReadinessEnabled(process.env))(
           "FINAL",
         )
         await observePortReclaimed("AFTER_SIGTERM_R2_PORT_RECLAIMED")
+        await observeDbSessionsGone("AFTER_SIGTERM_R2_DB_SESSIONS_GONE")
 
         // ----------------------- M2 failure injection (on only; one server at a time)
         // Each starts after the previous one is stopped, so no two servers share
@@ -920,6 +1376,17 @@ describe.skipIf(!realServerReadinessEnabled(process.env))(
                 "INJECT_FLAG_INVALID_PORT_REFUSED",
               ),
           )
+        }
+
+        // ---------------------------------------------------- M4: database outage and recovery
+        // Separately switched on (PEEPHOLE_B2_METRICS_DB_OUTAGE=1). Stops and starts the dedicated test
+        // cluster ("18 pgtest", 127.0.0.1:5434) once, and only after proving that every client session on
+        // it belongs to this verification. Nothing is stopped if that cannot be shown.
+        if (
+          metricsMode === "on" &&
+          process.env.PEEPHOLE_B2_METRICS_DB_OUTAGE === "1"
+        ) {
+          await runDbOutage()
         }
       },
       25 * 60_000,

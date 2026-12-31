@@ -68,6 +68,15 @@ describe("production wiring of the metrics endpoint (server.ts)", () => {
     expect(call).toContain("version: readPackageVersion,")
     expect(call).toContain("env: process.env")
     // the API is handed the observers of the same runtime, nothing else
+    // M4 collectors get only the product pool, the readiness probe and the loop trackers
+    const compose = source.slice(
+      source.indexOf("composeMetricsRuntime({"),
+      source.indexOf("const api = await startNodePreviewApi"),
+    )
+    expect(compose).toMatch(/collectors: \{\s+database,\s+readiness,/)
+    expect(compose).toContain("static: staticActivity")
+    expect(compose).toContain("backend: [backendActivity]")
+    expect(compose).toContain("fullstack: [fullStackActivity]")
     expect(source).toContain("httpObserver: metrics.http,")
     expect(source).toContain("admissionObserver: metrics.admission,")
   })
@@ -142,7 +151,7 @@ describe("the scrape path has no route to the database, the file system or the n
   it("only the listener module uses timers, and no module calls Date.now or reads the environment on the scrape path", async () => {
     for (const [file, text] of await sources(OBSERVABILITY)) {
       const name = path.basename(file)
-      if (name !== "metricsServer.ts")
+      if (name !== "metricsServer.ts" && name !== "collector.ts")
         expect(text, name).not.toMatch(
           /\bset(?:Timeout|Interval|Immediate)\s*\(/,
         )
