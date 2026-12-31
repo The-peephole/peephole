@@ -41,6 +41,8 @@ export interface WorkerMetricsSnapshot {
     jobs_started_total: number
     queue_wait_unknown_total: number
     jobs_total: { ok: number; failed: number }
+    /** Leases that took over a job from an expired lease of another worker (M6). */
+    lease_recovered_total: number
     job_errors_total: {
       FETCH_FAILED: number
       INSTALL_FAILED: number
@@ -69,6 +71,15 @@ export interface WorkerMetricsSnapshot {
       install: WorkerMetricsHistogram
       build: WorkerMetricsHistogram
       publish: WorkerMetricsHistogram
+    }
+    /**
+     * Wall time of a job run on the worker's monotonic clock, by how it ended
+     * (M6). `ok` also holds jobs finished by reusing a cached artifact; those
+     * are told apart by cache_recheck_total{reused}.
+     */
+    job_duration_ms: {
+      ok: WorkerMetricsHistogram
+      failed: WorkerMetricsHistogram
     }
     sandbox_allocation_ms: WorkerMetricsHistogram
     queue_wait_ms: WorkerMetricsHistogram
@@ -170,7 +181,9 @@ function counterMap<T extends string>(labels: readonly T[]): Record<T, number> {
 export function createWorkerMetrics(): WorkerMetrics {
   let jobsStarted = 0
   let queueWaitUnknown = 0
+  let leaseRecovered = 0
   const jobs = counterMap(OUTCOMES)
+  const jobDuration = { ok: newHistogram(), failed: newHistogram() }
   const jobErrors = counterMap<ErrorLabel>([...ERROR_CODES, "UNKNOWN"])
   const cleanup = counterMap(OUTCOMES)
   const lease = counterMap(LEASE_OUTCOMES)
@@ -227,16 +240,33 @@ export function createWorkerMetrics(): WorkerMetrics {
         if (phase === undefined || !validDuration(duration)) return undefined
         return () => observe(phases[phase], duration)
       }
-      case "job_completed":
+      case "job_completed": {
+        const duration = validDuration(source.durationMs)
+          ? source.durationMs
+          : undefined
         return () => {
           jobs.ok += 1
+          // an invalid duration is unknown: the job is counted, the histogram gets nothing
+          if (duration !== undefined) observe(jobDuration.ok, duration)
         }
+      }
+      case "lease_acquired":
+        // only a literal true counts: a missing or odd value is not a recovery
+        return source.recovered === true
+          ? () => {
+              leaseRecovered += 1
+            }
+          : undefined
       case "job_failed": {
         const code: ErrorLabel =
           pick(source.errorCode, ERROR_CODES) ?? "UNKNOWN"
+        const duration = validDuration(source.durationMs)
+          ? source.durationMs
+          : undefined
         return () => {
           jobs.failed += 1
           jobErrors[code] += 1
+          if (duration !== undefined) observe(jobDuration.failed, duration)
         }
       }
       case "cleanup_finished": {
@@ -290,6 +320,7 @@ export function createWorkerMetrics(): WorkerMetrics {
           jobs_started_total: jobsStarted,
           queue_wait_unknown_total: queueWaitUnknown,
           jobs_total: { ok: jobs.ok, failed: jobs.failed },
+          lease_recovered_total: leaseRecovered,
           job_errors_total: { ...jobErrors },
           cleanup_total: { ok: cleanup.ok, failed: cleanup.failed },
           lease_total: { ...lease },
@@ -302,6 +333,10 @@ export function createWorkerMetrics(): WorkerMetrics {
             install: copyHistogram(phases.install),
             build: copyHistogram(phases.build),
             publish: copyHistogram(phases.publish),
+          },
+          job_duration_ms: {
+            ok: copyHistogram(jobDuration.ok),
+            failed: copyHistogram(jobDuration.failed),
           },
           sandbox_allocation_ms: copyHistogram(sandbox),
           queue_wait_ms: copyHistogram(queueWait),

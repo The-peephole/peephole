@@ -23,6 +23,11 @@ import {
   type HostSandboxSources,
 } from "./hostCollectors"
 import { createHostObservers, hostMetricDefinitions } from "./hostMetrics"
+import {
+  createPreviewLatencyObserver,
+  previewLatencyMetricDefinitions,
+} from "./previewLatencyMetrics"
+import type { PreviewLatencyObserver } from "../preview-api/ports"
 import type { MaintenanceObserver } from "../shared/maintenanceObserver"
 import type { SandboxAdmissionObserver } from "../preview-worker/gvisor/gvisorSandboxProvisioner"
 import { createHttpMetrics } from "./httpMetrics"
@@ -76,6 +81,8 @@ export interface MetricsRuntime {
   /** Observers for the host (M5): sandbox admission and the maintenance tick; undefined when metrics are off. */
   readonly sandbox: SandboxAdmissionObserver | undefined
   readonly maintenance: MaintenanceObserver | undefined
+  /** End-to-end preview latency (M6); undefined when metrics are off. */
+  readonly preview: PreviewLatencyObserver | undefined
   readonly enabled: boolean
   readonly listening: boolean
   start(): Promise<void>
@@ -129,6 +136,7 @@ const INERT: MetricsRuntime = Object.freeze({
   admission: undefined,
   sandbox: undefined,
   maintenance: undefined,
+  preview: undefined,
   enabled: false,
   listening: false,
   start: () => Promise.resolve(),
@@ -159,6 +167,7 @@ export function composeMetricsRuntime(
       ...httpMetricDefinitions(),
       ...collectorMetricDefinitions(),
       ...hostMetricDefinitions(),
+      ...previewLatencyMetricDefinitions(),
     ]
     const registry = createMetricsRegistry(own)
     registry.set("peephole_build_info", { version }, 1)
@@ -253,6 +262,7 @@ export function composeMetricsRuntime(
       admission: httpMetrics.admission,
       sandbox: hostObservers.sandbox,
       maintenance: hostObservers.maintenance,
+      preview: createPreviewLatencyObserver(registry),
       enabled: true,
       get listening() {
         return server.listening

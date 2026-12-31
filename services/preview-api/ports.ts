@@ -41,6 +41,19 @@ export type PreviewJobTerminalObserver = (
   transition: PreviewJobTerminalTransition,
 ) => void
 
+/**
+ * End-to-end result of one preview job, for metrics (M6): `ready_hit` the job
+ * was admitted as a cache hit (observed at admission), `ready_miss` a job that
+ * was queued and then became ready (a build, or a cache reuse by the worker),
+ * `failed` a job that became failed for any reason (including its deadline).
+ */
+export type PreviewLatencyResult = "ready_hit" | "ready_miss" | "failed"
+
+export interface PreviewLatencyObserver {
+  /** `elapsedMs` absent means unknown; it is never replaced by 0. */
+  record(result: PreviewLatencyResult, elapsedMs?: number): void
+}
+
 export interface PreviewJobStore {
   get(jobId: string): Promise<StoredPreviewJob | null>
   getByIdempotencyKey(

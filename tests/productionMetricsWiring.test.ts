@@ -239,3 +239,23 @@ describe("production wiring of the M5 host collectors and observers (server.ts)"
     expect(tick).toContain("maintenanceHeartbeat.tickFinished()")
   })
 })
+
+describe("production wiring of the M6 latency observer (server.ts)", () => {
+  it("attaches the end-to-end observer to the static control plane only when metrics produced one", async () => {
+    const source = await read("services/production/server.ts")
+    expect(source).toMatch(
+      /if \(metrics\.preview\)\s+composition\.controlPlane\.setLatencyObserver\(metrics\.preview\)/,
+    )
+    // after the metrics runtime exists and before the worker is composed from the same control plane
+    const order = [
+      "const metrics = composeMetricsRuntime(",
+      "composition.controlPlane.setLatencyObserver(",
+      "const worker = composeProductionWorker(",
+    ].map((token) => {
+      const index = source.indexOf(token)
+      expect(index, token).toBeGreaterThan(-1)
+      return index
+    })
+    expect(order).toEqual([...order].sort((a, b) => a - b))
+  })
+})

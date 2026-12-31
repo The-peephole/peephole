@@ -100,6 +100,18 @@ export const WORKER_METRIC_DEFINITIONS: readonly MetricDefinition[] =
       labels: [{ name: "result", values: CACHE_RESULTS }],
     },
     {
+      name: "peephole_worker_lease_recovered_total",
+      type: "counter",
+      help: "Leases that took over a job from an expired lease.",
+    },
+    {
+      name: "peephole_worker_job_duration_seconds",
+      type: "histogram",
+      help: "Seconds a worker spent on a job, by how it ended; cache reuse counts as ok.",
+      labels: [{ name: "outcome", values: OUTCOME }],
+      buckets: WORKER_DURATION_BUCKETS_SECONDS,
+    },
+    {
       name: "peephole_worker_phase_duration_seconds",
       type: "histogram",
       help: "Duration of a job phase in seconds.",

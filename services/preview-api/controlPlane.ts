@@ -26,6 +26,8 @@ import type {
   PreviewArtifactCache,
   PreviewArtifactSigner,
   PreviewJobStore,
+  PreviewJobTerminalObserver,
+  PreviewLatencyObserver,
   PreviewPlanResolver,
   PreviewQueue,
   PreviewQuota,
@@ -70,6 +72,8 @@ export interface PreviewControlPlaneOptions {
   artifactTtlMs?: number
   now?: () => Date
   createId?: () => string
+  /** Monotonic milliseconds, only for the duration of a cache-hit admission. */
+  monotonicNow?: () => number
 }
 
 export interface CreatePreviewJobResult {
@@ -82,6 +86,9 @@ export class PreviewControlPlane {
   private readonly artifactTtlMs: number
   private readonly now: () => Date
   private readonly createId: () => string
+  /** Passed to every store update that can finish a job; undefined when not observed. */
+  private onTerminal: PreviewJobTerminalObserver | undefined
+  private latencyObserver: PreviewLatencyObserver | undefined
 
   constructor(
     private readonly planResolver: PreviewPlanResolver,
@@ -100,6 +107,28 @@ export class PreviewControlPlane {
     if (!/^[a-z\d._-]{1,64}$/i.test(options.runnerVersion)) {
       throw new Error("Runner version is invalid.")
     }
+  }
+
+  /**
+   * Attaches the end-to-end latency observer (M6) after construction, because
+   * the metrics runtime is composed after the control plane. Never called when
+   * metrics are off: then no observer exists and no store update carries one.
+   */
+  setLatencyObserver(observer: PreviewLatencyObserver | undefined): void {
+    this.latencyObserver = observer
+    this.onTerminal = observer
+      ? (transition) => {
+          // a real active -> ready|failed transition, already committed
+          try {
+            const result =
+              transition.result === "ready" ? "ready_miss" : "failed"
+            if (transition.elapsedMs === undefined) observer.record(result)
+            else observer.record(result, transition.elapsedMs)
+          } catch {
+            // observability never changes a job's outcome
+          }
+        }
+      : undefined
   }
 
   async create(
@@ -134,6 +163,7 @@ export class PreviewControlPlane {
     requesterSubject: string,
     quotaRequester?: PreviewRequester,
   ): Promise<CreatePreviewJobResult> {
+    const admissionStartedAt = this.readMonotonic()
     const target = validateCreateInput(request, idempotencyKey)
     const requestFingerprint = await createRequestFingerprint(request, target)
     const existing = await this.store.getByIdempotencyKey(
@@ -253,7 +283,39 @@ export class PreviewControlPlane {
       }
     }
 
+    // A job admitted as a cache hit is ready from the start; only the request that
+    // created it counts (an idempotent replay returns the existing job, created=false).
+    if (persisted.created && persisted.job.status === "ready")
+      this.observeAdmissionHit(admissionStartedAt)
     return { created: persisted.created, job: toPublicJob(persisted.job) }
+  }
+
+  private observeAdmissionHit(startedAt: number | undefined): void {
+    const observer = this.latencyObserver
+    if (!observer) return
+    try {
+      const finished = this.readMonotonic()
+      const elapsed =
+        startedAt !== undefined && finished !== undefined
+          ? finished - startedAt
+          : Number.NaN
+      if (Number.isFinite(elapsed) && elapsed >= 0)
+        observer.record("ready_hit", elapsed)
+      else observer.record("ready_hit")
+    } catch {
+      // observability never changes a job's outcome
+    }
+  }
+
+  /** Only read when observed; a failing clock gives undefined, never a made-up value. */
+  private readMonotonic(): number | undefined {
+    if (!this.latencyObserver) return undefined
+    try {
+      const value = (this.options.monotonicNow ?? (() => performance.now()))()
+      return Number.isFinite(value) ? value : undefined
+    } catch {
+      return undefined
+    }
   }
 
   async getForOrchestration(
@@ -338,19 +400,23 @@ export class PreviewControlPlane {
     abandon = false,
   ): Promise<boolean> {
     let started = false
-    await this.store.update(jobId, (job) => {
-      if (!ACTIVE_STATUSES.has(job.status)) return job
-      if (abandon || (recovered && job.status !== "queued")) {
-        return {
-          ...transition(job, "failed", this.now()),
-          errorCode: "RUNNER_UNAVAILABLE",
-          errorMessage: SAFE_ERROR_MESSAGES.RUNNER_UNAVAILABLE,
+    await this.store.update(
+      jobId,
+      (job) => {
+        if (!ACTIVE_STATUSES.has(job.status)) return job
+        if (abandon || (recovered && job.status !== "queued")) {
+          return {
+            ...transition(job, "failed", this.now()),
+            errorCode: "RUNNER_UNAVAILABLE",
+            errorMessage: SAFE_ERROR_MESSAGES.RUNNER_UNAVAILABLE,
+          }
         }
-      }
-      if (job.status !== "queued") return job
-      started = true
-      return transition(job, "fetching", this.now())
-    })
+        if (job.status !== "queued") return job
+        started = true
+        return transition(job, "fetching", this.now())
+      },
+      this.onTerminal,
+    )
     return started
   }
 
@@ -395,19 +461,23 @@ export class PreviewControlPlane {
     }
 
     let completed = false
-    await this.store.update(jobId, (job) => {
-      if (
-        job.status !== "fetching" ||
-        new Date(job.expiresAt).getTime() <= this.now().getTime()
-      )
-        return job
-      completed = true
-      return {
-        ...transition(job, "ready", this.now()),
-        artifact,
-        expiresAt: expiresAt.toISOString(),
-      }
-    })
+    await this.store.update(
+      jobId,
+      (job) => {
+        if (
+          job.status !== "fetching" ||
+          new Date(job.expiresAt).getTime() <= this.now().getTime()
+        )
+          return job
+        completed = true
+        return {
+          ...transition(job, "ready", this.now()),
+          artifact,
+          expiresAt: expiresAt.toISOString(),
+        }
+      },
+      this.onTerminal,
+    )
     return completed
   }
 
@@ -421,14 +491,17 @@ export class PreviewControlPlane {
   }
 
   async failWorkerJob(jobId: string, code: PreviewJobErrorCode): Promise<void> {
-    await this.store.update(jobId, (job) =>
-      ACTIVE_STATUSES.has(job.status)
-        ? {
-            ...transition(job, "failed", this.now()),
-            errorCode: code,
-            errorMessage: SAFE_ERROR_MESSAGES[code],
-          }
-        : job,
+    await this.store.update(
+      jobId,
+      (job) =>
+        ACTIVE_STATUSES.has(job.status)
+          ? {
+              ...transition(job, "failed", this.now()),
+              errorCode: code,
+              errorMessage: SAFE_ERROR_MESSAGES[code],
+            }
+          : job,
+      this.onTerminal,
     )
   }
 
@@ -436,14 +509,18 @@ export class PreviewControlPlane {
     jobId: string,
     errorCode: PreviewJobErrorCode,
   ): Promise<PreviewJob> {
-    const updated = await this.store.update(jobId, (job) => {
-      assertActive(job)
-      return {
-        ...transition(job, "failed", this.now()),
-        errorCode,
-        errorMessage: SAFE_ERROR_MESSAGES[errorCode],
-      }
-    })
+    const updated = await this.store.update(
+      jobId,
+      (job) => {
+        assertActive(job)
+        return {
+          ...transition(job, "failed", this.now()),
+          errorCode,
+          errorMessage: SAFE_ERROR_MESSAGES[errorCode],
+        }
+      },
+      this.onTerminal,
+    )
 
     return toPublicJob(updated)
   }
@@ -466,17 +543,21 @@ export class PreviewControlPlane {
       current.id,
       expiresAt,
     )
-    const updated = await this.store.update(jobId, (job) => {
-      if (job.status !== "publishing") {
-        throw invalidTransition(job.status, "ready")
-      }
+    const updated = await this.store.update(
+      jobId,
+      (job) => {
+        if (job.status !== "publishing") {
+          throw invalidTransition(job.status, "ready")
+        }
 
-      return {
-        ...transition(job, "ready", now),
-        artifact,
-        expiresAt: expiresAt.toISOString(),
-      }
-    })
+        return {
+          ...transition(job, "ready", now),
+          artifact,
+          expiresAt: expiresAt.toISOString(),
+        }
+      },
+      this.onTerminal,
+    )
     await this.artifactCache.put(current.cacheKey, artifactId, expiresAt)
 
     return toPublicJob(updated)
@@ -514,28 +595,32 @@ export class PreviewControlPlane {
       return job
     }
 
-    return this.store.update(job.id, (current) => {
-      if (current.status === "expired") {
+    return this.store.update(
+      job.id,
+      (current) => {
+        if (current.status === "expired") {
+          return current
+        }
+
+        if (ACTIVE_STATUSES.has(current.status)) {
+          return {
+            ...transition(current, "failed", this.now()),
+            errorCode: "RUNNER_TIMEOUT",
+            errorMessage: SAFE_ERROR_MESSAGES.RUNNER_TIMEOUT,
+          }
+        }
+
+        if (TERMINAL_STATUSES.has(current.status)) {
+          return {
+            ...transition(current, "expired", this.now()),
+            artifact: null,
+          }
+        }
+
         return current
-      }
-
-      if (ACTIVE_STATUSES.has(current.status)) {
-        return {
-          ...transition(current, "failed", this.now()),
-          errorCode: "RUNNER_TIMEOUT",
-          errorMessage: SAFE_ERROR_MESSAGES.RUNNER_TIMEOUT,
-        }
-      }
-
-      if (TERMINAL_STATUSES.has(current.status)) {
-        return {
-          ...transition(current, "expired", this.now()),
-          artifact: null,
-        }
-      }
-
-      return current
-    })
+      },
+      this.onTerminal,
+    )
   }
 }
 
