@@ -51,3 +51,13 @@ gauges (duplicates in flight) are sampled and reported as observed minimum/maxim
 
 ## Not part of this plan
 Implementing Singleflight, changing the queue, the cache or the admission path, any AWS or paid resource, and any load test run before the integrated session is approved.
+
+## What the pilot established, and what blocks the real experiment (2027-01-01)
+Evidence: `C:\dev\evidence\peephole\P5-METRICS-M5M6-REAL` (pilot R6, hash-listed) and `...-DIAG` (diagnosis D1, D2).
+
+**Measurement scope of the pilot (what the numbers mean):** jobs were inserted with the product's own `PostgresPreviewJobStore.createOrGet`, not through the HTTP API. Therefore: HTTP idempotent replay and API cache hits (`ready_hit`) were **not applicable**, not zero; "store created N distinct jobs" is a separate fact; the client latency is **database submit until the polled job row is terminal** (poll 100 ms), not a user request; a "warm" run is a **worker reuse** (`cache_recheck reused`), not an API hit. The real API path (GitHub plan resolution, admission, `ready_hit`) is a separate scope that needs credentials.
+**Measured with W=1 (one run each, not performance results):** one cold build ~10-11 s end to end, a worker reuse ~0.9 s, six identical requests cost one build because the worker serialises them and the cache is filled by the first; nothing in W=1 can show duplicate builds. A W=2 run with load never executed.
+**Blockers before the real experiment:**
+1. The first pilot left one allocation bundle after three W=1 scenarios and the following W=2 server did not start. A diagnosis run of the single same-R2 scenario on a fresh server did **not** reproduce it, and W=2 starts cleanly on a clean environment. Cause: unexplained (INCONCLUSIVE). The sequence that produced it (R1-cold, R1-warm, then R2-cold on one server) must be examined once, with the diagnostic harness, before a long run can be trusted. Cleanup runs after the job is `ready` and a failed cleanup never changes the job status: only `cleanup_finished{failed}`, `peephole_worker_cleanup_total{outcome="failed"}` and stderr show it, so every run must record those and stop at the first unexplained residue.
+2. The collector interval (15 s) is longer than a pilot job (~10 s): allocation/lease gauges can miss a whole job. Use logs and counters, or lengthen the work.
+3. Unknown is not 0: a failed scrape, an absent series, a stale collector or an unreadable marker must be reported as unknown (the harness now does).
