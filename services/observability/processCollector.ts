@@ -156,7 +156,12 @@ export function createProcessCollector(
 export function nodeProcessSources(
   loops: ProcessSources["loops"],
 ): ProcessSources {
-  const histogram = monitorEventLoopDelay({ resolution: 20 })
+  // Node records the whole interval between two samples, so every value includes
+  // the sampling resolution; the lag is that value minus the resolution (never below 0)
+  const resolutionMs = 20
+  const histogram = monitorEventLoopDelay({ resolution: resolutionMs })
+  const lagSeconds = (nanoseconds: number): number =>
+    Math.max(0, nanoseconds / 1e9 - resolutionMs / 1000)
   return {
     rssBytes: () => process.memoryUsage.rss(),
     heapUsedBytes: () => process.memoryUsage().heapUsed,
@@ -166,9 +171,9 @@ export function nodeProcessSources(
       read() {
         if (histogram.count === 0) return undefined
         return {
-          p50: histogram.percentile(50) / 1e9,
-          p99: histogram.percentile(99) / 1e9,
-          max: histogram.max / 1e9,
+          p50: lagSeconds(histogram.percentile(50)),
+          p99: lagSeconds(histogram.percentile(99)),
+          max: lagSeconds(histogram.max),
         }
       },
       reset: () => histogram.reset(),

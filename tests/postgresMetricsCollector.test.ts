@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto"
+import net from "node:net"
 import { Pool } from "pg"
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest"
 
@@ -9,13 +10,17 @@ import {
 import { collectorMetricDefinitions } from "../services/observability/collectorMetrics"
 import { createMetricsRegistry } from "../services/observability/metricsRegistry"
 import {
+  SHARED_APPLICATION_NAME,
   SHARED_STATE_STATEMENTS,
   createSharedStateCollector,
   readSharedState,
   sharedStateGauges,
 } from "../services/observability/sharedStateCollector"
 import { readPostgresConfig } from "../services/preview-api/postgres/config"
-import { PgPoolDatabase } from "../services/preview-api/postgres/database"
+import {
+  PgPoolDatabase,
+  type SqlExecutor,
+} from "../services/preview-api/postgres/database"
 import { applyPostgresMigrations } from "../services/preview-api/postgres/migrate"
 
 const connectionString = process.env.PEEPHOLE_POSTGRES_TEST_URL
@@ -381,5 +386,291 @@ describeWithPostgres("shared-state collector against PostgreSQL", () => {
         ?.value
     expect(value("peephole_collector_last_run_ok")).toBe(1)
     expect(value("peephole_shared_artifact_cache_entries")).toBe(0)
+  })
+
+  it("reads every statement from ONE snapshot (REPEATABLE READ), where READ COMMITTED would see a concurrent change", async () => {
+    // inspect what the collector's setup really establishes
+    const level = await database.transaction(async (client) => {
+      for (const statement of SHARED_STATE_STATEMENTS.setup)
+        await client.query(statement)
+      const shown = await client.query<{
+        transaction_isolation: string
+        transaction_read_only: string
+        application_name: string
+      }>(
+        "SELECT current_setting('transaction_isolation') AS transaction_isolation, current_setting('transaction_read_only') AS transaction_read_only, current_setting('application_name') AS application_name",
+      )
+      return shown.rows[0]
+    })
+    expect(level).toEqual({
+      transaction_isolation: "repeatable read",
+      transaction_read_only: "on",
+      application_name: SHARED_APPLICATION_NAME,
+    })
+    // after the transaction the session is the product's again: no isolation level, no name left behind
+    const after = await database.query<{ n: string }>(
+      "SELECT current_setting('application_name') AS n",
+    )
+    expect(after.rows[0]?.n).not.toBe(SHARED_APPLICATION_NAME)
+
+    // a change committed by another session between two statements of the read
+    const insertJob = async () => {
+      const id = await job("queued", "late", "late-key")
+      return id
+    }
+    let injected = false
+    const interfering = {
+      transaction: <T>(
+        operation: Parameters<typeof database.transaction<T>>[0],
+        options?: Parameters<typeof database.transaction<T>>[1],
+      ) =>
+        database.transaction(
+          (client) =>
+            operation({
+              query: (async (text: string, values?: readonly unknown[]) => {
+                const result = await client.query(text, values)
+                if (!injected && text === SHARED_STATE_STATEMENTS.staticQueue) {
+                  injected = true
+                  await insertJob() // another pool connection, committed at once
+                }
+                return result
+              }) as SqlExecutor["query"],
+            }),
+          options,
+        ),
+    }
+    const gauges = sharedStateGauges(await readSharedState(interfering))
+    expect(injected).toBe(true)
+    // the job arrived after the snapshot was taken: the whole read does not see it
+    expect(
+      gauge(gauges, "peephole_shared_preview_jobs_active", {
+        status: "queued",
+      }),
+    ).toBe(0)
+    // the very next read does
+    const next = sharedStateGauges(await readSharedState(database))
+    expect(
+      gauge(next, "peephole_shared_preview_jobs_active", { status: "queued" }),
+    ).toBe(1)
+
+    // control: the same interference under the default isolation shows the job within one read
+    await database.query("DELETE FROM peephole_preview_jobs")
+    let injectedControl = false
+    const seenInControl = await database.transaction(async (client) => {
+      await client.query("SELECT count(*) FROM peephole_preview_jobs")
+      if (!injectedControl) {
+        injectedControl = true
+        await insertJob()
+      }
+      const second = await client.query<{ n: string }>(
+        "SELECT count(*) AS n FROM peephole_preview_jobs",
+      )
+      return Number(second.rows[0]?.n)
+    })
+    expect(seenInControl).toBe(1) // READ COMMITTED: statements of one transaction can disagree
+  })
+
+  describe("a connection that stops answering", () => {
+    /** A TCP relay to the database that can be frozen: bytes are dropped, sockets stay open (a black hole). */
+    async function freezableProxy() {
+      const target = new URL(connectionString as string)
+      let frozen = false
+      const sockets = new Set<net.Socket>()
+      const server = net.createServer((client) => {
+        const upstream = net.connect({
+          host: target.hostname,
+          port: Number(target.port || 5432),
+        })
+        sockets.add(client)
+        sockets.add(upstream)
+        const closeBoth = () => {
+          client.destroy()
+          upstream.destroy()
+        }
+        client.on("error", closeBoth)
+        upstream.on("error", closeBoth)
+        client.on("close", closeBoth)
+        upstream.on("close", closeBoth)
+        client.on("data", (chunk) => {
+          if (!frozen) upstream.write(chunk)
+        })
+        upstream.on("data", (chunk) => {
+          if (!frozen) client.write(chunk)
+        })
+      })
+      await new Promise<void>((resolve) =>
+        server.listen(0, "127.0.0.1", resolve),
+      )
+      const port = (server.address() as net.AddressInfo).port
+      const url = new URL(connectionString as string)
+      url.hostname = "127.0.0.1"
+      url.port = String(port)
+      return {
+        url: url.toString(),
+        freeze: () => void (frozen = true),
+        thaw: () => void (frozen = false),
+        close: async () => {
+          for (const socket of sockets) socket.destroy()
+          await new Promise<void>((resolve) => server.close(() => resolve()))
+        },
+      }
+    }
+    const sessions = async (applicationName: string) => {
+      const result = await database.query<{ n: string }>(
+        "SELECT count(*) AS n FROM pg_stat_activity WHERE application_name = $1",
+        [applicationName],
+      )
+      return Number(result.rows[0]?.n)
+    }
+    const eventually = async (
+      read: () => Promise<number>,
+      want: number,
+      ms = 5_000,
+    ) => {
+      const deadline = Date.now() + ms
+      let value = await read()
+      while (value !== want && Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 50))
+        value = await read()
+      }
+      return value
+    }
+
+    it("is destroyed on abort, so the read ends, close() returns at once and the session is gone from the server", async () => {
+      const proxy = await freezableProxy()
+      const name = `metrics_test_${randomUUID().slice(0, 8)}`
+      const pool = new PgPoolDatabase({
+        ...readPostgresConfig({
+          PEEPHOLE_DATABASE_URL: proxy.url,
+          PEEPHOLE_DATABASE_POOL_SIZE: "2",
+        }).pool,
+        application_name: name,
+        connectionTimeoutMillis: 2_000,
+      })
+      try {
+        await pool.query("SELECT 1") // an idle connection exists and will be reused
+        expect(await sessions(name)).toBe(1)
+        proxy.freeze() // the network now swallows everything
+        const controller = new AbortController()
+        const begun = Date.now()
+        const reading = readSharedState(pool, undefined, controller.signal)
+        await new Promise((resolve) => setTimeout(resolve, 300))
+        controller.abort()
+        await expect(reading).rejects.toThrow()
+        expect(Date.now() - begun).toBeLessThan(3_000)
+        const closing = Date.now()
+        await pool.close() // would wait for a checked-out client for ever if the connection were only abandoned
+        expect(Date.now() - closing).toBeLessThan(2_000)
+        proxy.thaw()
+        expect(await eventually(() => sessions(name), 0)).toBe(0)
+      } finally {
+        proxy.thaw()
+        await pool.close().catch(() => undefined)
+        await proxy.close()
+      }
+    })
+
+    it("through the runner a timeout destroys the connection, frees the slot, and the next run succeeds after the network returns", async () => {
+      const proxy = await freezableProxy()
+      const name = `metrics_test_${randomUUID().slice(0, 8)}`
+      const pool = new PgPoolDatabase({
+        ...readPostgresConfig({
+          PEEPHOLE_DATABASE_URL: proxy.url,
+          PEEPHOLE_DATABASE_POOL_SIZE: "2",
+        }).pool,
+        application_name: name,
+        connectionTimeoutMillis: 2_000,
+      })
+      const registry = createMetricsRegistry(collectorMetricDefinitions())
+      const runner = createCollectorRunner({
+        registry,
+        collectors: [
+          eraseCollector(
+            createSharedStateCollector(pool, {
+              intervalMs: 600,
+              timeoutMs: 300,
+            }),
+          ),
+        ],
+      })
+      const value = (family: string, name: string) =>
+        registry
+          .snapshot()
+          .families.find((f) => f.name === family)
+          ?.samples.find((x) => x.labels.join("|") === name)?.value
+      try {
+        await pool.query("SELECT 1")
+        proxy.freeze()
+        runner.start()
+        await new Promise((resolve) => setTimeout(resolve, 500))
+        expect(
+          value("peephole_collector_runs_total", "shared_db|timeout"),
+        ).toBe(1)
+        expect(value("peephole_collector_last_run_ok", "shared_db")).toBe(0)
+        expect(runner.running).toBe(0) // the abort really ended the work
+        expect(await eventually(() => sessions(name), 0)).toBe(0) // and no connection accumulated
+        proxy.thaw()
+        await new Promise((resolve) => setTimeout(resolve, 1_500))
+        expect(value("peephole_collector_last_run_ok", "shared_db")).toBe(1)
+        expect(
+          value("peephole_shared_artifact_cache_entries", ""),
+        ).toBeDefined()
+      } finally {
+        proxy.thaw()
+        await runner.stop()
+        await pool.close().catch(() => undefined)
+        await proxy.close()
+      }
+    })
+
+    it("the collector's own session is named for the length of its transaction and never longer", async () => {
+      let during = -1
+      await database.transaction(async (client) => {
+        for (const statement of SHARED_STATE_STATEMENTS.setup)
+          await client.query(statement)
+        const seen = await client.query<{ n: string }>(
+          "SELECT count(*) AS n FROM pg_stat_activity WHERE application_name = $1 AND pid = pg_backend_pid()",
+          [SHARED_APPLICATION_NAME],
+        )
+        during = Number(seen.rows[0]?.n)
+      })
+      expect(during).toBe(1)
+      expect(await sessions(SHARED_APPLICATION_NAME)).toBe(0)
+    })
+  })
+
+  it("an idle connection that the server terminates does not end the process, is logged once with a fixed code, and the pool reconnects", async () => {
+    const lines: string[] = []
+    const config = readPostgresConfig({
+      PEEPHOLE_DATABASE_URL: connectionString,
+      PEEPHOLE_DATABASE_POOL_SIZE: "2",
+    }).pool
+    const victim = new PgPoolDatabase(
+      { ...config, application_name: "metrics_idle_victim" },
+      { log: (line) => lines.push(line) },
+    )
+    const uncaught: unknown[] = []
+    const onUncaught = (error: unknown) => void uncaught.push(error)
+    process.on("uncaughtException", onUncaught)
+    try {
+      await victim.query("SELECT 1") // an idle pooled connection now exists
+      await database.query(
+        "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name = 'metrics_idle_victim'",
+      )
+      await new Promise((resolve) => setTimeout(resolve, 300))
+      expect(uncaught).toEqual([])
+      expect(lines).toHaveLength(1)
+      expect(lines[0]).toMatch(
+        /^\[peephole\] database: an idle connection was lost \(code=[A-Z0-9_]+\)$/,
+      )
+      expect(lines[0]).not.toMatch(/127\.0\.0\.1|localhost|postgres:\/\//)
+      // the pool is still usable: it connects again on demand
+      expect(
+        (await victim.query<{ one: number }>("SELECT 1 AS one")).rows[0]?.one,
+      ).toBe(1)
+    } finally {
+      process.off("uncaughtException", onUncaught)
+      await victim.close()
+    }
   })
 })

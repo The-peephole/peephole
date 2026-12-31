@@ -83,11 +83,11 @@ describe("statements", () => {
     SHARED_STATE_STATEMENTS.perRequester,
     SHARED_STATE_STATEMENTS.artifactCache,
   ]
-  it("are read-only: only SELECT, SET TRANSACTION READ ONLY and SET LOCAL, nothing that writes, locks or changes a schema", () => {
+  it("are read-only: only SELECT, SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY and SET LOCAL, nothing that writes, locks or changes a schema", () => {
     for (const statement of all) {
       const text = statement.trim()
       expect(text, text).toMatch(
-        /^(SELECT|SET TRANSACTION READ ONLY$|SET LOCAL )/,
+        /^(SELECT|SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY$|SET LOCAL )/,
       )
       expect(text, text).not.toMatch(
         /\b(INSERT|UPDATE|DELETE|DROP|ALTER|CREATE|TRUNCATE|GRANT|REVOKE|COPY|VACUUM|ANALYZE|LOCK|NOTIFY|LISTEN|CALL|DO)\b/i,
@@ -98,8 +98,10 @@ describe("statements", () => {
       expect(text, text).not.toMatch(/;/)
     }
   })
-  it("begin with READ ONLY and bound every statement, lock wait and idle time", () => {
-    expect(SHARED_STATE_STATEMENTS.setup[0]).toBe("SET TRANSACTION READ ONLY")
+  it("begin with one REPEATABLE READ, READ ONLY snapshot and bound every statement, lock wait and idle time", () => {
+    expect(SHARED_STATE_STATEMENTS.setup[0]).toBe(
+      "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY",
+    )
     expect(SHARED_STATE_STATEMENTS.setup.join(" ")).toMatch(
       /statement_timeout = 3000/,
     )
@@ -141,10 +143,12 @@ describe("readSharedState", () => {
     await readSharedState(reader)
     expect(log.entered).toBe(1)
     expect(log.left).toBe(1)
-    expect(log.statements.slice(0, 4)).toEqual([
-      ...SHARED_STATE_STATEMENTS.setup,
-    ])
-    expect(log.statements).toHaveLength(4 + 6)
+    expect(
+      log.statements.slice(0, SHARED_STATE_STATEMENTS.setup.length),
+    ).toEqual([...SHARED_STATE_STATEMENTS.setup])
+    expect(log.statements).toHaveLength(
+      SHARED_STATE_STATEMENTS.setup.length + 6,
+    )
   })
 
   it("an empty database is a real zero everywhere (a successful read), not unknown", async () => {
@@ -328,5 +332,39 @@ describe("as a collector", () => {
       ]),
     )
     expect(text).not.toMatch(/user-42|k-1|requester|cache_key/)
+  })
+})
+
+describe("transaction options", () => {
+  it("the read is handed an abort signal and a client-side deadline, so a connection that stops answering is destroyed", async () => {
+    let seen: { signal?: AbortSignal; abortAfterMs?: number } | undefined
+    const reader: SharedStateReader = {
+      transaction: async (_operation, options) => {
+        seen = options
+        throw new Error("stop here")
+      },
+    }
+    const controller = new AbortController()
+    await expect(
+      readSharedState(reader, undefined, controller.signal),
+    ).rejects.toThrow("stop here")
+    expect(seen?.signal).toBe(controller.signal)
+    expect(seen?.abortAfterMs).toBeGreaterThan(SHARED_TRANSACTION_BUDGET_MS)
+    expect(seen?.abortAfterMs).toBeLessThan(60_000)
+  })
+  it("the collector forwards the runner's signal to the read", async () => {
+    let seen: AbortSignal | undefined
+    const reader: SharedStateReader = {
+      transaction: async (_operation, options) => {
+        seen = options?.signal
+        throw new Error("stop here")
+      },
+    }
+    const collector = createSharedStateCollector(reader)
+    const controller = new AbortController()
+    await expect(
+      Promise.resolve(collector.collect(controller.signal)),
+    ).rejects.toThrow()
+    expect(seen).toBe(controller.signal)
   })
 })

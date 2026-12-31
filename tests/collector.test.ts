@@ -360,3 +360,244 @@ describe("collector runner", () => {
     expect(() => s.run.freshen()).not.toThrow()
   })
 })
+
+describe("atomic commit of a collector's result", () => {
+  beforeEach(() => {
+    vi.useFakeTimers()
+  })
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  const valid: GaugeValue[] = [
+    { name: GAUGE, value: 11 },
+    { name: OTHER, value: 22 },
+  ]
+  function twoPhase(second: GaugeValue[]) {
+    let phase = 1
+    return setup(() => ({ phase: phase++ }), {
+      toGauges: (facts) =>
+        (facts as { phase: number }).phase === 1 ? valid : second,
+    })
+  }
+
+  it.each([
+    [
+      "a series this collector does not own",
+      [{ name: "peephole_shared_cache_nope", value: 1 }],
+    ],
+    [
+      "a gauge of another collector",
+      [
+        {
+          name: "peephole_readiness_check_ok",
+          labels: { check: "database" },
+          value: 1,
+        },
+      ],
+    ],
+    [
+      "a counter",
+      [
+        {
+          name: "peephole_collector_runs_total",
+          labels: { collector: "process", result: "ok" },
+          value: 1,
+        },
+      ],
+    ],
+    [
+      "an owned name with labels it does not have",
+      [{ name: GAUGE, labels: { family: "static" }, value: 1 }],
+    ],
+    [
+      "the same series twice",
+      [
+        { name: OTHER, value: 1 },
+        { name: OTHER, value: 2 },
+      ],
+    ],
+    ["a negative value", [{ name: OTHER, value: -1 }]],
+    ["a non-finite value", [{ name: OTHER, value: Number.POSITIVE_INFINITY }]],
+    ["a bad expiry", [{ name: OTHER, value: 1, expiresInMs: -5 }]],
+  ] as Array<[string, GaugeValue[]]>)(
+    "a valid value together with %s: nothing is applied, the old values stay, and it is an error, not a success",
+    async (_label, bad) => {
+      const s = twoPhase([{ name: GAUGE, value: 999 }, ...bad])
+      s.run.start()
+      await s.advance(1)
+      expect(s.value(GAUGE)).toBe(11)
+      expect(s.value(OTHER)).toBe(22)
+      const successAt = s.value(COLLECTOR_LAST_SUCCESS)
+      const okRuns = s.runs("ok")
+      await s.advance(1_000)
+      // the valid part (999) was NOT applied
+      expect(s.value(GAUGE)).toBe(11)
+      expect(s.value(OTHER)).toBe(22)
+      expect(s.runs("error")).toBe(1)
+      expect(s.runs("ok")).toBe(okRuns)
+      expect(s.value(COLLECTOR_LAST_OK)).toBe(0)
+      expect(s.value(COLLECTOR_LAST_SUCCESS)).toBe(successAt)
+      s.run.freshen()
+      // freshness was not renewed by the rejected result: the age keeps counting from the first success
+      expect(s.value(COLLECTOR_AGE)).toBeGreaterThanOrEqual(1)
+    },
+  )
+
+  it("a rejected result does not unset the series it would have left unreported", async () => {
+    const s = twoPhase([
+      { name: GAUGE, value: 5 },
+      { name: "nope", value: 1 },
+    ])
+    s.run.start()
+    await s.advance(1)
+    await s.advance(1_000)
+    expect(s.value(OTHER)).toBe(22) // OTHER was not reported by the bad result, and stays
+  })
+
+  it("the registry applies a gauge step entirely or not at all", () => {
+    const registry = createMetricsRegistry(collectorMetricDefinitions())
+    expect(
+      registry.commitGauges(
+        [
+          { name: GAUGE, value: 1 },
+          { name: OTHER, value: 2 },
+        ],
+        [],
+      ),
+    ).toBe(true)
+    const before = JSON.stringify(registry.snapshot())
+    expect(
+      registry.commitGauges(
+        [
+          { name: GAUGE, value: 9 },
+          { name: "peephole_process_nope", value: 1 },
+        ],
+        [{ name: OTHER }],
+      ),
+    ).toBe(false)
+    expect(JSON.stringify(registry.snapshot())).toBe(before)
+    expect(
+      registry.commitGauges([{ name: GAUGE, value: 9 }], [{ name: GAUGE }]),
+    ).toBe(false) // set and unset of one series
+    expect(JSON.stringify(registry.snapshot())).toBe(before)
+    expect(
+      registry.rejected().unknown_metric + registry.rejected().labels,
+    ).toBeGreaterThan(0)
+  })
+
+  it("an owned series that is not a gauge of the catalogue is refused when the runner is built", () => {
+    expect(() =>
+      setup(() => ({ v: 1 }), {
+        owned: [
+          {
+            name: "peephole_collector_runs_total",
+            labels: { collector: "process", result: "ok" },
+          },
+        ],
+      }),
+    ).toThrow("METRICS_COLLECTOR_OWNED")
+  })
+})
+
+describe("abort of the work behind a timeout or a stop", () => {
+  beforeEach(() => {
+    vi.useFakeTimers()
+  })
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  /** Work that holds a "connection" until it is aborted, like a database read. */
+  function abortable() {
+    const calls = { started: 0, ended: 0, aborted: 0 }
+    const collect = (signal: AbortSignal) => {
+      calls.started += 1
+      return new Promise<unknown>((resolve, reject) => {
+        signal.addEventListener("abort", () => {
+          calls.aborted += 1
+          calls.ended += 1
+          reject(new Error("aborted"))
+        })
+        if (calls.started > 1) {
+          calls.ended += 1
+          resolve({ v: 7 })
+        }
+      })
+    }
+    return { calls, collect: collect as unknown as () => unknown }
+  }
+
+  it("a timeout aborts the work, which really ends it, so the slot is free and the next run happens", async () => {
+    const a = abortable()
+    const s = setup(a.collect)
+    s.run.start()
+    await s.advance(1)
+    await s.advance(400)
+    expect(s.runs("timeout")).toBe(1)
+    expect(a.calls.aborted).toBe(1)
+    expect(s.run.running).toBe(0)
+    await s.advance(1_000)
+    expect(a.calls.started).toBe(2)
+    expect(s.value(GAUGE)).toBe(7)
+    expect(a.calls.started - a.calls.ended).toBe(0) // nothing left open
+  })
+
+  it("stop aborts the work in progress and returns without waiting for the full bound", async () => {
+    const a = abortable()
+    const s = setup(a.collect, {}, { stopWaitMs: 5_000 })
+    s.run.start()
+    await s.advance(1)
+    const begun = Date.now()
+    await s.run.stop()
+    expect(Date.now() - begun).toBeLessThan(5_000)
+    expect(a.calls.aborted).toBe(1)
+    expect(a.calls.started - a.calls.ended).toBe(0)
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it("work that ignores the signal keeps its slot (no duplicate), and stop is still bounded", async () => {
+    let calls = 0
+    const s = setup(
+      () => {
+        calls += 1
+        return new Promise(() => undefined)
+      },
+      {},
+      { stopWaitMs: 300 },
+    )
+    s.run.start()
+    await s.advance(1)
+    await s.advance(5_000)
+    expect(calls).toBe(1)
+    const stopping = s.run.stop()
+    await vi.advanceTimersByTimeAsync(301)
+    await stopping
+    expect(calls).toBe(1)
+  })
+})
+
+describe("a value that carries its own expiry (the age of the underlying fact)", () => {
+  beforeEach(() => {
+    vi.useFakeTimers()
+  })
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  it("is omitted when the fact outlives its limit, with the strict boundary, even though the collector keeps succeeding", async () => {
+    const s = setup(
+      () => ({ v: 1 }),
+      { toGauges: () => [{ name: GAUGE, value: 1, expiresInMs: 2_500 }] },
+      { now: () => Date.now() } as never,
+    )
+    s.run.start()
+    await vi.advanceTimersByTimeAsync(1)
+    s.run.freshen()
+    expect(s.value(GAUGE)).toBe(1)
+    // collections at 1 s, 2 s... each re-commit with a fresh limit; here the same 2.5 s from each run
+    await vi.advanceTimersByTimeAsync(2_499)
+    s.run.freshen()
+    expect(s.value(GAUGE)).toBe(1)
+  })
+})

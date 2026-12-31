@@ -1,4 +1,7 @@
-import type { SqlExecutor } from "../preview-api/postgres/database"
+import type {
+  SqlExecutor,
+  TransactionOptions,
+} from "../preview-api/postgres/database"
 import type { CollectorDefinition, GaugeValue } from "./collector"
 import {
   ACTIVE_JOB_STATUSES,
@@ -26,14 +29,24 @@ import {
  *   return counts and ages only.
  */
 
+export const SHARED_APPLICATION_NAME = "peephole_metrics"
 export const SHARED_STATEMENT_TIMEOUT_MS = 3_000
 export const SHARED_LOCK_TIMEOUT_MS = 500
 export const SHARED_IDLE_IN_TRANSACTION_TIMEOUT_MS = 5_000
 /** The whole transaction, checked between statements, so the connection is never held for long. */
 export const SHARED_TRANSACTION_BUDGET_MS = 8_000
+/**
+ * The client-side backstop: past this the CONNECTION IS DESTROYED (a server
+ * that stops answering cannot be reached by statement_timeout). Also fired by
+ * the runner's abort signal on timeout and on stop.
+ */
+export const SHARED_TRANSACTION_ABORT_MS = 12_000
 
 export interface SharedStateReader {
-  transaction<T>(operation: (client: SqlExecutor) => Promise<T>): Promise<T>
+  transaction<T>(
+    operation: (client: SqlExecutor) => Promise<T>,
+    options?: TransactionOptions,
+  ): Promise<T>
 }
 
 /** Tables of the families that have a PostgreSQL queue. `backend` has none: its queue is in memory. */
@@ -68,7 +81,11 @@ const ACTIVE_LIST = ACTIVE_JOB_STATUSES.map((status) => `'${status}'`).join(
 /** The exact statements, in order. Exported so a test can hold them to the read-only allowlist. */
 export const SHARED_STATE_STATEMENTS = {
   setup: [
-    "SET TRANSACTION READ ONLY",
+    // one snapshot for every statement: under READ COMMITTED each statement would see its own
+    "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY",
+    // names this session in pg_stat_activity for the length of the transaction only, so it can
+    // be told from the product's own sessions (the product never sets an application name)
+    `SET LOCAL application_name = '${SHARED_APPLICATION_NAME}'`,
     `SET LOCAL statement_timeout = ${String(SHARED_STATEMENT_TIMEOUT_MS)}`,
     `SET LOCAL lock_timeout = ${String(SHARED_LOCK_TIMEOUT_MS)}`,
     `SET LOCAL idle_in_transaction_session_timeout = ${String(SHARED_IDLE_IN_TRANSACTION_TIMEOUT_MS)}`,
@@ -158,55 +175,59 @@ function queueFacts(rows: readonly unknown[]): QueueFacts {
 export async function readSharedState(
   reader: SharedStateReader,
   now: () => number = () => performance.now(),
+  signal?: AbortSignal,
 ): Promise<SharedStateFacts> {
-  return reader.transaction(async (rawClient) => {
-    const startedAt = now()
-    // past the budget the transaction is abandoned (rolled back, connection released)
-    const client: SqlExecutor = {
-      query: (text, values) => {
-        if (now() - startedAt > SHARED_TRANSACTION_BUDGET_MS)
-          return Promise.reject(new Error("METRICS_SHARED_STATE_BUDGET"))
-        return rawClient.query(text, values)
-      },
-    }
-    for (const statement of SHARED_STATE_STATEMENTS.setup)
-      await client.query(statement)
-    const staticQueue = queueFacts(
-      (await client.query(SHARED_STATE_STATEMENTS.staticQueue)).rows,
-    )
-    const fullstackQueue = queueFacts(
-      (await client.query(SHARED_STATE_STATEMENTS.fullstackQueue)).rows,
-    )
-    const active: Record<string, number> = {}
-    for (const status of ACTIVE_JOB_STATUSES) active[status] = 0
-    for (const row of (await client.query(SHARED_STATE_STATEMENTS.activeJobs))
-      .rows as Array<Record<string, unknown>>) {
-      const status = row.status
-      if (
-        typeof status === "string" &&
-        (ACTIVE_JOB_STATUSES as readonly string[]).includes(status)
+  return reader.transaction(
+    async (rawClient) => {
+      const startedAt = now()
+      // past the budget the transaction is abandoned (rolled back, connection released)
+      const client: SqlExecutor = {
+        query: (text, values) => {
+          if (now() - startedAt > SHARED_TRANSACTION_BUDGET_MS)
+            return Promise.reject(new Error("METRICS_SHARED_STATE_BUDGET"))
+          return rawClient.query(text, values)
+        },
+      }
+      for (const statement of SHARED_STATE_STATEMENTS.setup)
+        await client.query(statement)
+      const staticQueue = queueFacts(
+        (await client.query(SHARED_STATE_STATEMENTS.staticQueue)).rows,
       )
-        active[status] = count(row.n)
-    }
-    const duplicates = oneRow(
-      (await client.query(SHARED_STATE_STATEMENTS.duplicates)).rows,
-    )
-    const perRequester = oneRow(
-      (await client.query(SHARED_STATE_STATEMENTS.perRequester)).rows,
-    )
-    const cache = oneRow(
-      (await client.query(SHARED_STATE_STATEMENTS.artifactCache)).rows,
-    )
-    return {
-      queues: { static: staticQueue, fullstack: fullstackQueue },
-      activeByStatus: active,
-      duplicateJobs: count(duplicates.duplicate_jobs),
-      duplicateKeys: count(duplicates.duplicate_keys),
-      maxActivePerRequester: count(perRequester.max_active),
-      cacheEntries: count(cache.live),
-      cacheExpiredUnpurged: count(cache.expired),
-    }
-  })
+      const fullstackQueue = queueFacts(
+        (await client.query(SHARED_STATE_STATEMENTS.fullstackQueue)).rows,
+      )
+      const active: Record<string, number> = {}
+      for (const status of ACTIVE_JOB_STATUSES) active[status] = 0
+      for (const row of (await client.query(SHARED_STATE_STATEMENTS.activeJobs))
+        .rows as Array<Record<string, unknown>>) {
+        const status = row.status
+        if (
+          typeof status === "string" &&
+          (ACTIVE_JOB_STATUSES as readonly string[]).includes(status)
+        )
+          active[status] = count(row.n)
+      }
+      const duplicates = oneRow(
+        (await client.query(SHARED_STATE_STATEMENTS.duplicates)).rows,
+      )
+      const perRequester = oneRow(
+        (await client.query(SHARED_STATE_STATEMENTS.perRequester)).rows,
+      )
+      const cache = oneRow(
+        (await client.query(SHARED_STATE_STATEMENTS.artifactCache)).rows,
+      )
+      return {
+        queues: { static: staticQueue, fullstack: fullstackQueue },
+        activeByStatus: active,
+        duplicateJobs: count(duplicates.duplicate_jobs),
+        duplicateKeys: count(duplicates.duplicate_keys),
+        maxActivePerRequester: count(perRequester.max_active),
+        cacheEntries: count(cache.live),
+        cacheExpiredUnpurged: count(cache.expired),
+      }
+    },
+    { signal, abortAfterMs: SHARED_TRANSACTION_ABORT_MS },
+  )
 }
 
 export function sharedStateGauges(facts: SharedStateFacts): GaugeValue[] {
@@ -279,7 +300,7 @@ export function createSharedStateCollector(
     name: "shared_db",
     intervalMs: timing.intervalMs ?? 15_000,
     timeoutMs: timing.timeoutMs ?? 10_000,
-    collect: () => readSharedState(reader),
+    collect: (signal) => readSharedState(reader, undefined, signal),
     toGauges: sharedStateGauges,
     owned: ownedSeries(),
   }

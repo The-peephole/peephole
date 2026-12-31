@@ -31,8 +31,17 @@ const zeroQueue = {
   oldest_age: 0,
 }
 
-function reader(mode: "ok" | "fail" | "hang" | { ok: () => boolean } = "ok") {
-  const calls = { transactions: 0, statements: 0, open: 0, closed: 0 }
+function reader(
+  mode:
+    "ok" | "fail" | "hang" | "hang-abortable" | { ok: () => boolean } = "ok",
+) {
+  const calls = {
+    aborted: 0,
+    transactions: 0,
+    statements: 0,
+    open: 0,
+    closed: 0,
+  }
   const answers = new Map<string, unknown[]>([
     [
       SHARED_STATE_STATEMENTS.staticQueue,
@@ -56,7 +65,10 @@ function reader(mode: "ok" | "fail" | "hang" | { ok: () => boolean } = "ok") {
     [SHARED_STATE_STATEMENTS.artifactCache, [{ live: "7", expired: "0" }]],
   ])
   const r: SharedStateReader = {
-    async transaction<T>(operation: (client: SqlExecutor) => Promise<T>) {
+    async transaction<T>(
+      operation: (client: SqlExecutor) => Promise<T>,
+      options?: { signal?: AbortSignal },
+    ) {
       calls.transactions += 1
       calls.open += 1
       try {
@@ -64,6 +76,14 @@ function reader(mode: "ok" | "fail" | "hang" | { ok: () => boolean } = "ok") {
           mode === "fail" || (typeof mode === "object" && !mode.ok())
         if (failing) throw new Error("connect ECONNREFUSED secret-host:5432")
         if (mode === "hang") return await new Promise<T>(() => undefined)
+        if (mode === "hang-abortable")
+          // a driver that honours the abort: the connection is destroyed and the read ends
+          return await new Promise<T>((_resolve, reject) => {
+            options?.signal?.addEventListener("abort", () => {
+              calls.aborted += 1
+              reject(new Error("TRANSACTION_ABORTED"))
+            })
+          })
         return await operation({
           query: async (text: string) => {
             calls.statements += 1
@@ -283,7 +303,9 @@ describe("collectors inside the metrics runtime", () => {
     expect(calls.transactions).toBeGreaterThanOrEqual(3)
     expect(calls.transactions).toBeLessThanOrEqual(6)
     expect(calls.open).toBe(calls.closed)
-    expect(calls.statements).toBe(calls.transactions * 10)
+    expect(calls.statements).toBe(
+      calls.transactions * (SHARED_STATE_STATEMENTS.setup.length + 6),
+    )
   })
 
   it("a database that is down costs the values and a counter, never a scrape or a number", async () => {
@@ -387,6 +409,50 @@ describe("collectors inside the metrics runtime", () => {
     expect(Date.now() - begun).toBeLessThan(1_500)
     await sleep(250)
     expect(calls.transactions).toBe(1)
+  })
+
+  it("a timeout aborts the database read, which ends it, so connections never accumulate and the next run can follow", async () => {
+    const port = await freeLoopbackPort()
+    const { r, calls } = reader("hang-abortable")
+    const { runtime } = build(on(port), {
+      database: r,
+      ...fast,
+      processSources: fakeProcess().sources,
+    })
+    await runtime.start()
+    await sleep(700)
+    const text = await scrape(port)
+    expect(
+      valueOf(
+        text,
+        'peephole_collector_runs_total{collector="shared_db",result="timeout"}',
+      ),
+    ).toBeGreaterThanOrEqual(2)
+    // every read that was started has been aborted and closed except possibly the one running now
+    expect(calls.transactions - calls.closed).toBeLessThanOrEqual(1)
+    expect(calls.aborted).toBeGreaterThanOrEqual(2)
+    await runtime.stop()
+    expect(calls.open).toBe(calls.closed) // nothing left open after stop
+  })
+
+  it("stop aborts a read in progress at once instead of waiting for the bound", async () => {
+    const port = await freeLoopbackPort()
+    const { r, calls } = reader("hang-abortable")
+    const { runtime } = build(on(port), {
+      database: r,
+      intervalMs: 10_000,
+      timeoutMs: 8_000, // far longer than the test: only stop can end the read
+      runner: { stopWaitMs: 5_000 },
+      processSources: fakeProcess().sources,
+    })
+    await runtime.start()
+    await sleep(150)
+    expect(calls.transactions).toBe(1)
+    const begun = Date.now()
+    await runtime.stop()
+    expect(Date.now() - begun).toBeLessThan(1_000)
+    expect(calls.aborted).toBe(1)
+    expect(calls.open).toBe(calls.closed)
   })
 
   it("stop clears the collectors, the event-loop sampling and the port, and nothing runs afterwards", async () => {

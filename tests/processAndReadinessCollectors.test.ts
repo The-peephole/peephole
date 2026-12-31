@@ -175,16 +175,19 @@ describe("readiness mirror", () => {
         name: "peephole_readiness_check_ok",
         labels: { check: "database" },
         value: 1,
+        expiresInMs: 60_000,
       },
       {
         name: "peephole_readiness_check_ok",
         labels: { check: "workers.static" },
         value: 0,
+        expiresInMs: 60_000,
       },
       {
         name: "peephole_readiness_check_ok",
         labels: { check: "maintenance" },
         value: 1,
+        expiresInMs: 60_000,
       },
     ])
   })
@@ -194,7 +197,7 @@ describe("readiness mirror", () => {
     const { p, lines } = probe([{ name: "database", run }])
     const mirror = createReadinessMirror(p)
     for (let i = 0; i < 10; i += 1) {
-      mirror.collect()
+      mirror.collect(new AbortController().signal)
       vi.advanceTimersByTime(20_000)
     }
     expect(run).not.toHaveBeenCalled()
@@ -206,7 +209,7 @@ describe("readiness mirror", () => {
       const m = createReadinessMirror(q.p)
       const out: boolean[] = []
       for (let i = 0; i < 5; i += 1) {
-        if (withMirror) m.collect()
+        if (withMirror) m.collect(new AbortController().signal)
         out.push(await q.p.isReady())
         vi.advanceTimersByTime(1_500)
       }
@@ -231,7 +234,9 @@ describe("readiness mirror", () => {
     await p.isReady()
     p.setShuttingDown()
     const facts = readReadinessFacts(p, 60_000)
-    expect(facts.checks).toEqual([{ name: "database", ok: true }])
+    expect(facts.checks).toEqual([
+      { name: "database", ok: true, remainingMs: 60_000 },
+    ])
   })
 
   it("is a readiness collector with standard timing", () => {

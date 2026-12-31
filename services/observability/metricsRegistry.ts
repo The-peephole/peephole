@@ -87,6 +87,23 @@ export interface MetricsRegistry {
   set(name: string, labels: LabelValues | undefined, value: number): boolean
   /** Returns a gauge to *unknown* (omitted from snapshots). */
   unset(name: string, labels?: LabelValues): boolean
+  /**
+   * Sets and unsets gauges as ONE step: every entry is validated first (a known
+   * gauge, a defined label combination, a finite value, no series named twice
+   * across `sets` and `unsets`); if any entry is invalid nothing changes and
+   * it returns false, otherwise everything is applied and it returns true.
+   */
+  commitGauges(
+    sets: ReadonlyArray<{
+      readonly name: string
+      readonly labels?: LabelValues
+      readonly value: number
+    }>,
+    unsets: ReadonlyArray<{
+      readonly name: string
+      readonly labels?: LabelValues
+    }>,
+  ): boolean
   /** Records a finite, non-negative observation (in the exposition unit) into a histogram. */
   observe(name: string, labels: LabelValues | undefined, value: number): boolean
   snapshot(): MetricsSnapshot
@@ -390,6 +407,43 @@ export function createMetricsRegistry(
         entry.cells.known[slot] = false
         return true
       })
+    },
+    commitGauges(sets, unsets) {
+      try {
+        const planned: Array<{ entry: Entry; slot: number; value?: number }> =
+          []
+        const seen = new Set<string>()
+        const plan = (
+          item: { name: unknown; labels?: unknown },
+          value: number | undefined,
+        ): boolean => {
+          const resolved = resolve(item.name, "gauge", item.labels)
+          if (typeof resolved === "string") return reject(resolved)
+          if (value !== undefined && !finite(value)) return reject("value")
+          const key = `${resolved.entry.metric.name} ${String(resolved.slot)}`
+          if (seen.has(key)) return reject("labels") // the same series twice
+          seen.add(key)
+          planned.push({
+            ...resolved,
+            ...(value === undefined ? {} : { value }),
+          })
+          return true
+        }
+        for (const item of sets) if (!plan(item, item.value)) return false
+        for (const item of unsets) if (!plan(item, undefined)) return false
+        for (const step of planned) {
+          if (step.value === undefined) {
+            step.entry.cells.values[step.slot] = 0
+            step.entry.cells.known[step.slot] = false
+          } else {
+            step.entry.cells.values[step.slot] = step.value
+            step.entry.cells.known[step.slot] = true
+          }
+        }
+        return true
+      } catch {
+        return reject("internal")
+      }
     },
     observe(name, labels, value) {
       return apply(name, "histogram", labels, (entry, slot) => {
