@@ -80,16 +80,11 @@ export class GVisorSandboxProvisioner implements SandboxProvisioner {
   }
 
   async allocate(jobId: string): Promise<GVisorPreviewWorkspace> {
-    const baseRootfsBytes = await directoryLogicalBytes(
-      this.options.baseRootfsImage,
-    )
-    // ArchiveByteStore is currently in-memory. Keeping the compressed archive
-    // budget in this reservation makes a future disk staging change fail safe.
-    const futureOutsideBytes =
-      DEFAULT_ARCHIVE_LIMITS.maxCompressedBytes +
-      DEFAULT_OUTPUT_LIMITS.maxTotalBytes
+    const futureOutsideBytes = FUTURE_OUTSIDE_BYTES
     const allocation = await this.diskManager.createAllocation({
-      expectedOutsideBytes: baseRootfsBytes + futureOutsideBytes,
+      expectedOutsideBytes: await expectedJobOutsideBytes(
+        this.options.baseRootfsImage,
+      ),
     })
     const containerRoot = path.join(allocation.bundleDir, "rootfs")
 
@@ -261,4 +256,21 @@ export class GVisorSandboxProvisioner implements SandboxProvisioner {
       throw error
     }
   }
+}
+
+// ArchiveByteStore is currently in-memory. Keeping the compressed archive
+// budget in this reservation makes a future disk staging change fail safe.
+const FUTURE_OUTSIDE_BYTES =
+  DEFAULT_ARCHIVE_LIMITS.maxCompressedBytes +
+  DEFAULT_OUTPUT_LIMITS.maxTotalBytes
+
+/**
+ * Bytes a job keeps outside its sandbox image on the host: the base rootfs copy
+ * plus the archive and output budgets. Shared by allocation and by the
+ * readiness disk check so both apply the same admission requirement.
+ */
+export async function expectedJobOutsideBytes(
+  baseRootfsImage: string,
+): Promise<number> {
+  return (await directoryLogicalBytes(baseRootfsImage)) + FUTURE_OUTSIDE_BYTES
 }

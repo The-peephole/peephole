@@ -162,12 +162,20 @@ export function workerFamilyCheck(
   }
 }
 
-export function diskCheck(disk: {
-  hasAdmissionHeadroom?: () => Promise<boolean>
-}): ReadinessCheck | undefined {
+export function diskCheck(
+  disk: {
+    hasAdmissionHeadroom?: (expectedOutsideBytes?: number) => Promise<boolean>
+  },
+  /** Bytes one real job reserves outside its image (as the provisioner does). */
+  expectedOutsideBytes?: () => Promise<number>,
+): ReadinessCheck | undefined {
   const probe = disk.hasAdmissionHeadroom
   if (!probe) return undefined
-  return { name: "disk", run: () => probe.call(disk) }
+  return {
+    name: "disk",
+    run: async () =>
+      probe.call(disk, expectedOutsideBytes ? await expectedOutsideBytes() : 0),
+  }
 }
 
 /** Liveness of the periodic maintenance loop (reapers and purges). */

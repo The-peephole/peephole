@@ -991,6 +991,22 @@ describe("LoopbackSandboxDiskManager", () => {
         ).resolves.toBeDefined()
       })
 
+      it("counts the bytes a real job will keep outside its image, as createAllocation does", async () => {
+        // Regression: readiness used 0 and said "ready" while the allocator,
+        // asked for a real job's expectedOutsideBytes, would refuse.
+        const disks = manager(need + 999)
+        await expect(disks.hasAdmissionHeadroom(1_000)).resolves.toBe(false)
+        await expect(
+          disks.createAllocation({ expectedOutsideBytes: 1_000 }),
+        ).rejects.toThrow()
+        const enough = manager(need + 1_000)
+        await expect(enough.hasAdmissionHeadroom(1_000)).resolves.toBe(true)
+        await expect(
+          enough.createAllocation({ expectedOutsideBytes: 1_000 }),
+        ).resolves.toBeDefined()
+        await expect(enough.hasAdmissionHeadroom(-1)).resolves.toBe(false)
+      })
+
       it("counts the bytes already reserved by live bundles", async () => {
         let free = need + 100
         const disks = manager(0, {

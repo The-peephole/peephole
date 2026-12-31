@@ -265,6 +265,21 @@ describe("readiness checks", () => {
     ).resolves.toBe(false)
   })
 
+  it("diskCheck asks with the bytes one real job reserves", async () => {
+    const asked: Array<number | undefined> = []
+    const check = diskCheck(
+      {
+        hasAdmissionHeadroom: async (bytes) => {
+          asked.push(bytes)
+          return true
+        },
+      },
+      async () => 123,
+    )!
+    await check.run()
+    expect(asked).toEqual([123])
+  })
+
   it("maintenance is unhealthy only after max(5 intervals, 10 minutes) without a finished tick", () => {
     let t = 0
     const heartbeat = new MaintenanceHeartbeat(() => t)

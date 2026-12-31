@@ -20,6 +20,7 @@ import { NetworkAllocationRegistry } from "../preview-worker/gvisor/networkAlloc
 import { LoopbackSandboxDiskManager } from "../preview-worker/gvisor/sandboxDisk"
 import { NetworkLeaseManager } from "../preview-worker/gvisor/subnetAllocator"
 import { PreviewWorkerLoop } from "../preview-worker/workerLoop"
+import { expectedJobOutsideBytes } from "../preview-worker/gvisor/gvisorSandboxProvisioner"
 import { composeWorkerObservability } from "./workerObservability"
 import { runArtifactCachePurge } from "../preview-api/postgres/artifactCache"
 import { WorkerLoopActivityTracker } from "../shared/workerActivity"
@@ -315,13 +316,24 @@ async function main(): Promise<void> {
   const backendActivity = new WorkerLoopActivityTracker()
   const fullStackActivity = new WorkerLoopActivityTracker()
   const maintenanceHeartbeat = new MaintenanceHeartbeat()
+  // The base rootfs does not change while the process runs: measure it once.
+  let jobOutsideBytes: Promise<number> | undefined
+  const cachedJobOutsideBytes = (): Promise<number> => {
+    jobOutsideBytes ??= expectedJobOutsideBytes(
+      productionConfig.baseRootfsImage,
+    ).catch((error: unknown) => {
+      jobOutsideBytes = undefined
+      throw error
+    })
+    return jobOutsideBytes
+  }
   const readiness = new ReadinessProbe({
     checks: [
       databaseCheck([
         () => composition.isReady(),
         () => fullStackComposition.isReady(),
       ]),
-      diskCheck(diskManager),
+      diskCheck(diskManager, cachedJobOutsideBytes),
       workerFamilyCheck("static", staticActivity),
       workerFamilyCheck("backend", [backendActivity]),
       workerFamilyCheck("fullstack", [fullStackActivity]),

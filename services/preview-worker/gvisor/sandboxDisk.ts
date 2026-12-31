@@ -113,7 +113,7 @@ export interface SandboxDiskManager {
    * reserved by live bundles that createAllocation() requires)? Any error
    * answers false. Optional so that test doubles need not implement it.
    */
-  hasAdmissionHeadroom?(): Promise<boolean>
+  hasAdmissionHeadroom?(expectedOutsideBytes?: number): Promise<boolean>
 }
 
 export interface LoopbackSandboxDiskManagerOptions {
@@ -216,19 +216,33 @@ export class LoopbackSandboxDiskManager implements SandboxDiskManager {
     this.removeDirectory = options.removeDirectory ?? removeDirectoryRecursively
   }
 
-  async hasAdmissionHeadroom(): Promise<boolean> {
-    try {
-      const bundlesRoot = await realpath(this.bundlesRootDir)
-      const reserved = await this.sumReservedOutsideBytes()
-      await assertFreeSpace(
-        bundlesRoot,
-        this.hardLimitBytes + this.minimumHostReserveBytes + reserved,
-        this.statFilesystem,
-      )
-      return true
-    } catch {
-      return false
+  async hasAdmissionHeadroom(expectedOutsideBytes = 0): Promise<boolean> {
+    // Same requirement as createAllocation() for a job that will keep
+    // `expectedOutsideBytes` outside its image. A read racing a concurrent
+    // create/destroy of a bundle can fail once without the disk being short, so
+    // one retry decides; a persistent error still answers false.
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      try {
+        assertNonNegativeBytes(
+          "expected outside allocation",
+          expectedOutsideBytes,
+        )
+        const bundlesRoot = await realpath(this.bundlesRootDir)
+        const reserved = await this.sumReservedOutsideBytes()
+        await assertFreeSpace(
+          bundlesRoot,
+          this.hardLimitBytes +
+            this.minimumHostReserveBytes +
+            expectedOutsideBytes +
+            reserved,
+          this.statFilesystem,
+        )
+        return true
+      } catch {
+        // retry once, then fail closed
+      }
     }
+    return false
   }
 
   async createAllocation(
