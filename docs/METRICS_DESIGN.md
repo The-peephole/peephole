@@ -490,11 +490,11 @@ and each leaves product behaviour unchanged:
 | Support PR | Change | Needed by |
 | --- | --- | --- |
 | S4 | read-only accessor for the last result of each `ReadinessProbe` check (no new check, no change to the boolean) | M4 |
-
-**S4 as implemented:** `ReadinessProbe.snapshot()` returns a fresh, deeply frozen `{ shuttingDown, ready, checks: [{ name, state: ok|failing|unknown, ageMs }] }` from results the existing `evaluate` already produced. It runs no check, starts no timer and never touches the cache, the timeouts, the log or the answer of `isReady()`. A check that has not finished an evaluation is `unknown` (not failing); a thrown, timed-out or still-outstanding check is `failing`, exactly as `/readyz` judges it. During shutdown `ready` is `false` and `shuttingDown` is `true` at once (as `isReady()`), results of an evaluation that finishes after shutdown began are not recorded (as the cache), and earlier results stay as they were. Tests: `tests/readinessSnapshot.test.ts`.
 | S5a | read-only accessor for the reserved outside bytes of the sandbox disk manager (today the sum is private) | M5 |
 | S5b | a typed error for "insufficient host disk space" in `createAllocation`, so a refusal is not recognised by message text | M5 |
 | S6 | job-store terminal update (`complete`/`fail`) returning the elapsed time computed by the database clock | M6 |
+
+**S4 as implemented:** `ReadinessProbe.snapshot()` returns a fresh, deeply frozen `{ shuttingDown, ready, checks: [{ name, state: ok|failing|unknown, ageMs }] }` from results the existing `evaluate` already produced. It runs no check, starts no timer and never touches the cache, the timeouts, the log or the answer of `isReady()`. A check that has not finished an evaluation is `unknown` (not failing); a thrown, timed-out or still-outstanding check is `failing`, exactly as `/readyz` judges it. During shutdown `ready` is `false` and `shuttingDown` is `true` at once (as `isReady()`), results of an evaluation that finishes after shutdown began are not recorded (as the cache), and earlier results stay as they were. Tests: `tests/readinessSnapshot.test.ts`.
 
 ### 11.4 Completion conditions (a milestone is done only when all hold)
 
