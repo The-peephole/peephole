@@ -199,7 +199,7 @@ describe("catalogue", () => {
       ...httpMetricDefinitions(),
       ...WORKER_METRIC_DEFINITIONS,
     ]
-    expect(computeSeriesCount(all)).toBe(353)
+    expect(computeSeriesCount(all)).toBe(390)
     const registry = createMetricsRegistry(httpMetricDefinitions())
     const rendered = createMetricsRenderer(httpMetricDefinitions()).render(
       registry.snapshot(),

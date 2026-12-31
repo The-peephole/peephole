@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest"
 
 import { collectorMetricDefinitions } from "../services/observability/collectorMetrics"
 import { hostMetricDefinitions } from "../services/observability/hostMetrics"
+import { previewLatencyMetricDefinitions } from "../services/observability/previewLatencyMetrics"
 import {
   WORKER_METRIC_DEFINITIONS,
   WORKER_DURATION_BUCKETS_SECONDS,
@@ -104,20 +105,21 @@ describe("catalogue", () => {
   it("has the documented number of series and respects the cap", () => {
     const doc = readFileSync("docs/METRICS_DESIGN.md", "utf8")
     const marker =
-      /<!-- series-count m1=(\d+) m2=(\d+) m3=(\d+) m4=(\d+) m5=(\d+) full-v1=(\d+) cap=(\d+) -->/.exec(
+      /<!-- series-count m1=(\d+) m2=(\d+) m3=(\d+) m4=(\d+) m5=(\d+) m6=(\d+) full-v1=(\d+) cap=(\d+) -->/.exec(
         doc,
       )
     expect(marker).not.toBeNull()
-    const [, m1, m2, m3, m4, m5, full, cap] = (marker ?? []).map(Number)
-    expect(computeSeriesCount(WORKER_METRIC_DEFINITIONS)).toBe(151)
-    expect(computeSeriesCount(WORKER_METRIC_DEFINITIONS)).toBe(m1)
+    const [, m1, m2, m3, m4, m5, m6, full, cap] = (marker ?? []).map(Number)
+    // M1 was the 151 series of the aggregator as it was; M6 adds job duration (2 x 18) and lease recovery (1)
+    expect(computeSeriesCount(WORKER_METRIC_DEFINITIONS)).toBe(151 + 37)
+    expect(computeSeriesCount(WORKER_METRIC_DEFINITIONS)).toBe((m1 ?? 0) + 37)
     // M2 adds the module's own four series (three counters and build_info)
     expect(
       computeSeriesCount([
         ...selfMetricDefinitions("0.3.1"),
         ...WORKER_METRIC_DEFINITIONS,
       ]),
-    ).toBe(155)
+    ).toBe(155 + 37)
     expect(m2).toBe(155)
     // M3 adds the HTTP and admission series (198)
     expect(
@@ -126,7 +128,7 @@ describe("catalogue", () => {
         ...httpMetricDefinitions(),
         ...WORKER_METRIC_DEFINITIONS,
       ]),
-    ).toBe(353)
+    ).toBe(353 + 37)
     expect(m3).toBe(353)
     // M4 added 70 series (shared state, process, worker loops, the readiness mirror, the freshness of
     // its three collectors); M5 adds the freshness of the two host collectors (12) and 36 host and
@@ -143,18 +145,31 @@ describe("catalogue", () => {
         ...hostMetricDefinitions(),
         ...WORKER_METRIC_DEFINITIONS,
       ]),
-    ).toBe(471)
+    ).toBe(471 + 37)
     expect(m5).toBe(471)
+    // M6 (as implemented): job duration 36 + lease recovery 1 + end-to-end latency 54 = 91 more
+    expect(
+      computeSeriesCount([
+        ...selfMetricDefinitions("0.3.1"),
+        ...httpMetricDefinitions(),
+        ...collectorMetricDefinitions(),
+        ...hostMetricDefinitions(),
+        ...previewLatencyMetricDefinitions(),
+        ...WORKER_METRIC_DEFINITIONS,
+      ]),
+    ).toBe(562)
+    expect(m6).toBe(562)
+    expect(computeSeriesCount(previewLatencyMetricDefinitions())).toBe(54)
     expect(cap).toBe(MAX_SERIES)
     expect(full).toBeLessThanOrEqual(MAX_SERIES)
     expect(full).toBeGreaterThanOrEqual(m1 as number)
   })
   it("builds a registry and a cap one series lower refuses it", () => {
     expect(createMetricsRegistry(WORKER_METRIC_DEFINITIONS).seriesCount).toBe(
-      151,
+      188,
     )
     expect(() =>
-      createMetricsRegistry(WORKER_METRIC_DEFINITIONS, { maxSeries: 150 }),
+      createMetricsRegistry(WORKER_METRIC_DEFINITIONS, { maxSeries: 187 }),
     ).toThrow("METRICS_DEFINITION_SERIES_CAP")
   })
   it("pins the aggregator's bounds and their conversion to seconds", () => {
@@ -175,7 +190,7 @@ describe("worker snapshot -> exposition", () => {
     const result = render(workerSnapshotToMetrics(snapshot))
     const families = parseExposition(result.text)
     expect(families).toHaveLength(WORKER_METRIC_DEFINITIONS.length)
-    expect(result.series).toBe(151)
+    expect(result.series).toBe(188)
 
     const value = (family: string, labels: Record<string, string> = {}) =>
       sampleValue(families, family, family, labels)
@@ -272,7 +287,7 @@ describe("worker snapshot -> exposition", () => {
     const families = parseExposition(
       render(workerSnapshotToMetrics(createWorkerMetrics().snapshot())).text,
     )
-    expect(families).toHaveLength(12)
+    expect(families).toHaveLength(14)
     expect(
       sampleValue(
         families,
@@ -338,7 +353,7 @@ describe("invalid input is unknown, never zero", () => {
     ["an empty object", {}],
   ])("%s yields every family declared and no sample", (_label, input) => {
     const families = familiesOf(input)
-    expect(families).toHaveLength(12)
+    expect(families).toHaveLength(14)
     expect(families.every((f) => f.samples.length === 0)).toBe(true)
   })
   it("a wrong schema or wrong bounds yield no samples at all", () => {
@@ -523,9 +538,9 @@ describe("hostile and sensitive input never reaches the exposition", () => {
     const text = render(workerSnapshotToMetrics(metrics.snapshot())).text
     for (const secret of SECRETS) expect(text).not.toContain(secret)
     const families = parseExposition(text)
-    expect(families).toHaveLength(12)
+    expect(families).toHaveLength(14)
     const lines = text.split("\n").filter((l) => l !== "" && !l.startsWith("#"))
-    expect(lines).toHaveLength(151)
+    expect(lines).toHaveLength(188)
   })
   it("every label value and metric name in the output is from the catalogue", () => {
     const allowedValues = new Set(
@@ -568,8 +583,8 @@ describe("size", () => {
     fill(snapshot.histograms.queue_wait_ms)
     fill(snapshot.histograms.lease_duration_ms)
     const result = render(workerSnapshotToMetrics(snapshot))
-    expect(result.series).toBe(151)
-    expect(parseExposition(result.text)).toHaveLength(12)
+    expect(result.series).toBe(188)
+    expect(parseExposition(result.text)).toHaveLength(14)
     expect(result.bytes).toBeLessThan(MAX_OUTPUT_BYTES * 0.75)
   })
 })

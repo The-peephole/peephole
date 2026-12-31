@@ -205,7 +205,7 @@ describe("collectors inside the metrics runtime", () => {
           1 &&
         valueOf(t, 'peephole_collector_last_run_ok{collector="process"}') === 1,
     )
-    expect(parseExposition(text)).toHaveLength(49)
+    expect(parseExposition(text)).toHaveLength(52)
     expect(
       valueOf(
         text,
@@ -270,7 +270,7 @@ describe("collectors inside the metrics runtime", () => {
     const lines = text
       .split("\n")
       .filter((l) => l !== "" && !l.startsWith("#")).length
-    expect(lines).toBeLessThanOrEqual(471)
+    expect(lines).toBeLessThanOrEqual(562)
     // "secret" is also a legitimate maintenance task label; the hostile text in this test is the host name
     expect(text).not.toMatch(/secret-host|ECONNREFUSED/)
   })

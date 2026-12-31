@@ -36,6 +36,7 @@ const COUNTER_SOURCES: Readonly<
   peephole_worker_jobs_started_total: (c) => c.jobs_started_total,
   peephole_worker_queue_wait_unknown_total: (c) => c.queue_wait_unknown_total,
   peephole_worker_jobs_total: (c) => c.jobs_total,
+  peephole_worker_lease_recovered_total: (c) => c.lease_recovered_total,
   peephole_worker_job_errors_total: (c) => c.job_errors_total,
   peephole_worker_cleanup_total: (c) => c.cleanup_total,
   peephole_worker_lease_total: (c) => c.lease_total,
@@ -47,6 +48,7 @@ const HISTOGRAM_SOURCES: Readonly<
   Record<string, (histograms: Record<string, unknown>) => unknown>
 > = {
   peephole_worker_phase_duration_seconds: (h) => h.phase_duration_ms,
+  peephole_worker_job_duration_seconds: (h) => h.job_duration_ms,
   peephole_worker_sandbox_allocation_seconds: (h) => h.sandbox_allocation_ms,
   peephole_worker_queue_wait_seconds: (h) => h.queue_wait_ms,
   peephole_worker_lease_duration_seconds: (h) => h.lease_duration_ms,

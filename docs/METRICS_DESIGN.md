@@ -371,7 +371,7 @@ M5 as implemented is **471** (the plan said 476): the freshness series exist onl
 
 The original plan counted 442 after M4. M4 as implemented is **423**: +3 for the `delayed` queue state (a queued row whose `available_at` is still in the future is not waiting work), -4 for the GitHub quota and cache series and -18 for the freshness series of the three collectors that do not exist yet (they would report `runs_total 0` for something that never runs). The 22 series move to M5 (host collectors) and to the GitHub change; the full-v1 total stays 567. The test asserts 423 against the catalogue and this marker.
 
-<!-- series-count m1=151 m2=155 m3=353 m4=423 m5=471 full-v1=572 cap=600 -->
+<!-- series-count m1=151 m2=155 m3=353 m4=423 m5=471 m6=562 full-v1=572 cap=600 -->
 
 Findings:
 
@@ -502,7 +502,7 @@ Not isolated, as section 9 says: the listener shares the event loop, heap and CP
 | M3 | HTTP route classification and admission counters (`static` only in v1) | 353 |
 | M4 | collector, shared PostgreSQL gauges (queue and job state; the backend family has no PostgreSQL queue), process gauges, worker loops, readiness mirror, freshness of the three collectors that exist (requires S4, #101) | 423 (design: 442, see 8.1) |
 | M5 | host gauges (sandbox disk, leases, free bytes, headroom), sandbox admission, maintenance series (needs S5a #103 and S5b #104) | 471 (design: 476, see 8.1) |
-| M6 | baselines for the next features: job duration, lease recovery, end-to-end latency (database clock), in-flight duplicates | 567 |
+| M6 | baselines for the next features: job duration, lease recovery, end-to-end latency (database clock), in-flight duplicates (the M4 gauges) | 562 (as implemented, see 6.6) |
 
 ### 11.2 Test layers
 
@@ -597,3 +597,24 @@ Still open (none blocks M1):
 **S6 as implemented:** `PreviewJobStore.update(jobId, update, onTerminal?)` takes an optional observer. It is called at most once, after the update committed, only when the stored status really moved from an active status (`queued`..`publishing`) to `ready` or `failed` (`terminalTransitionOf`); never for progress, an unchanged job, a replay of a finished job, a rejected transition or a rolled-back transaction. The PostgreSQL store adds one `CASE` expression to the `RETURNING` of the `UPDATE` it already runs (no extra query): the elapsed time is `clock_timestamp() - queue.created_at` of the job's `peephole_preview_queue` row (created with `now()` in the admission transaction), so only the database clock is used; the job row's `created_at` is the API's clock and is deliberately not used. With no queue row (or any non-finite or negative value) `elapsedMs` is absent: unknown, never 0. The in-memory store reports the transition without a duration. An observer that throws is swallowed. Existing callers pass no observer and see no change.
 
 **S6 correction (before merge):** the elapsed value is no longer clamped with `GREATEST(0, ...)`: a negative value (a database clock that went back, a queue row dated in the future) is returned raw and treated as unknown by the store, so a measured 0 and an unknown value are different. The calculation is part of the `UPDATE ... RETURNING` only when an observer was passed **and** the update really moves an active job to `ready` or `failed`; without an observer, for progress, and for a replay of a finished job the statement is the plain `RETURNING *` (no queue read, no clock read).
+
+### 6.6 M6 as implemented
+
+**Series: +91, 562 in total** (cap 600, margin 38; 572 with the GitHub change). Job duration 2 x 18 = 36, lease recovery 1, end-to-end latency 3 x 18 = 54. The 10 GitHub quota and cache series are **not** part of this change.
+
+- `peephole_worker_job_duration_seconds{outcome}`: the aggregator (`workerMetrics.ts`, the only aggregator) now observes the `durationMs` of `job_completed` (ok) and `job_failed` (failed), the worker's monotonic clock, same 15 bounds. A job without a valid duration is counted in `jobs_total` but not in the histogram (unknown, never 0). A job finished by **reusing a cached artifact** is an `ok` job with no build phases: it is told apart by `cache_recheck_total{result="reused"}` and by `phase_duration_seconds{phase="build"}` not moving, not by a label (no series were added for it).
+- `peephole_worker_lease_recovered_total`: counts `lease_acquired` events whose `recovered` is literally `true`.
+- `peephole_preview_end_to_end_seconds{result}` (`previewLatencyMetrics.ts`): observed by `PreviewControlPlane` through the optional observer attached with `setLatencyObserver` (never attached when metrics are off, so no store update carries an observer and no clock is read).
+  - `ready_miss`: a queued job that became ready (a build, or a reuse by the worker). The elapsed time is the S6 value (database clock, queue row creation to the terminal update).
+  - `failed`: a job that became failed for any reason, including its deadline and an abandoned or recovered lease. Same S6 value.
+  - `ready_hit`: a job admitted as a cache hit, observed once by the request that created it (an idempotent replay returns the existing job and is not counted). Its value is the monotonic time of the admission itself in this process.
+  - Not observed: progress, cancellation, expiry, a rejected or repeated completion or failure, a job that is already terminal, an update that rolled back. When the duration is unknown (no queue row, no database clock in the store, an invalid value) the job is **not** observed at all: no made-up 0, and no extra series to count the unknowns.
+  - Only the static family's control plane is observed in v1 (decision of the design); the full-stack control plane is not.
+- **Duplicate in-flight work (M4, checked, nothing new):** `peephole_shared_inflight_duplicate_jobs` is, among the active jobs (queued to publishing) at the moment of the shared-state read, the number of jobs beyond the first for each cache key (`sum(n - 1)`), i.e. the redundant builds that are in flight; `peephole_shared_inflight_duplicate_keys` is the number of cache keys that have more than one active job. Both are gauges of the last read (sampled every collector interval, omitted when stale), not a count of how many duplicate builds ever ran. How many builds were really executed against jobs that became ready is `worker_phase_duration_seconds_count{phase="build"}` against `worker_jobs_total{outcome="ok"}` (a reuse by the worker is `cache_recheck_total{result="reused"}`). These are inputs of the Singleflight baseline (`docs/SINGLEFLIGHT_BASELINE_PLAN.md`).
+- **Histogram percentiles are estimates.** A quantile computed from these buckets (`histogram_quantile`) interpolates inside a bucket and is only as precise as the bucket edges (5 ms ... 300 s, roughly a factor 2 to 2.5 apart); it is never a measured value.
+
+**6.6 corrections before merge (M6):**
+
+- **The three results do not share a starting point and must not be compared as one end-to-end latency.** `ready_hit` is the time the API spent admitting a cache hit (a monotonic reading inside one process, from the start of the admission to its end). `ready_miss` and `failed` run from the creation of the job's queue row (`now()` of the admission transaction) to the terminal update, both on the database clock; they do not include the time before the queue row exists (request parsing, plan resolution, quota) nor the time after the terminal update until a client sees it (polling). The user-perceived latency is measured from the request start until the terminal state is observed by an external load generator; this metric is a server-side baseline, not that number.
+- **Worker duration with a bad clock:** `job_completed` and `job_failed` carry an additive `durationKnown` field. It is false when a clock read threw or was not finite, or when time went backwards; `durationMs` is unchanged (the old clamped value, so the log contract is the same) and the aggregator skips such a duration (the job is still counted in `jobs_total`). An event without the field (an older emitter) is observed as before. Other events (phases, sandbox allocation, lease) still use the clamped value; this correction is deliberately limited to job duration.
+- **Metrics OFF:** no observer is attached to the control plane, so no store update carries one (the PostgreSQL statement is the plain `RETURNING *`), the admission does not read a clock, and nothing is observed.

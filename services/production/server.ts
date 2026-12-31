@@ -327,6 +327,10 @@ async function main(): Promise<void> {
     log: (line) => console.log(line),
   })
 
+  // M6: the end-to-end latency observer exists only when metrics are on
+  if (metrics.preview)
+    composition.controlPlane.setLatencyObserver(metrics.preview)
+
   const worker = composeProductionWorker(composition.controlPlane, {
     log: workerObservability.sink,
     baseRootfsImage: productionConfig.baseRootfsImage,

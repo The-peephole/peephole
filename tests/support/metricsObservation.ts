@@ -272,16 +272,16 @@ export interface ExpositionFacts {
 
 const EXPOSITION_TYPE = "text/plain; version=0.0.4; charset=utf-8"
 /**
- * M5 catalogue: 49 families (12 worker, 4 own, 4 HTTP/admission, 19 collector
- * and state, 10 host and maintenance). Samples: counters and event-recorded
- * series are always present (397 with no collector value yet: 151 worker + 4
- * own + 198 HTTP and admission + 15 collector run counters + 29 host counters);
+ * M6 catalogue: 52 families (14 worker, 4 own, 4 HTTP/admission, 19 collector
+ * and state, 10 host and maintenance, 1 end-to-end latency). Samples: counters and event-recorded
+ * series are always present (488 with no collector value yet: 188 worker + 4
+ * own + 198 HTTP and admission + 15 collector run counters + 29 host counters + 54 end-to-end);
  * gauges the collectors have not set (or that are stale) are omitted, never
- * zero, up to the 471 of the full catalogue.
+ * zero, up to the 562 of the catalogue.
  */
-const EXPECTED_FAMILIES = 49
-const MIN_SAMPLES = 397
-const MAX_SAMPLES = 471
+const EXPECTED_FAMILIES = 52
+const MIN_SAMPLES = 488
+const MAX_SAMPLES = 562
 
 /** Judges the text with the strict parser, never with the formatter's own view. */
 export function inspectExposition(
@@ -320,7 +320,7 @@ export function inspectExposition(
       (f) =>
         f.name.startsWith("peephole_worker_") &&
         f.name !== "peephole_worker_loops",
-    ).length === 12
+    ).length === 14
   const facts: ExpositionFacts = {
     families: families.length,
     samples,
