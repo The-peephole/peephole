@@ -32,18 +32,24 @@ Last verified: 2026-12-31 against `main` = `05d4447` (P4A/P4C real-host runs, se
 - Windows 11 host; WSL2 Ubuntu-24.04 (10 GB). Linux Node 24.20 is under `~/peephole-lab/toolchains` (PATH only), a
   SHA-512-verified runsc release-20261228.0 under `~/peephole-lab/p0c2a/extract` (used without installing), a disposable
   Postgres 18 cluster `pgtest` (127.0.0.1:5434, normally stopped). Nothing is installed system-wide.
-- Real-host results (evidence kept outside the repository under `C:devevidencepeephole`):
+- Real-host results. Evidence is kept outside the repository, on the Windows host under `C:\dev\evidence\peephole\` (from WSL:
+  `/mnt/c/dev/evidence/peephole/`): `P4A-REGRESSION`, `P4B-INSTALLRUNSC`, `P4C-REGRESSION`, `P4D-READINESS-DESIGN`; earlier phases `P0-*` to `P3C`:
   - P4A at `61296d6`: `test:postgres` 45/45, real gVisor `realGvisorSandbox` 15/15 and `realGvisorGoldenPath` 1/1, no residue.
   - P4A rerun at `05d4447` (Linux, guard applied): `npm ci` + `npm test` 3535 passed, 0 failed.
   - P4C at `05d4447` (dedicated parent, new rootfs, dedicated PostgreSQL 18, one suite at a time):
     M11 `realTemporaryDatabaseRuntime` 7/7 (8.2 s), M12 `realUserEnvironmentRuntime` 13/13 (E1-E5, G1-G6, H2/H3; 36.5 s),
     combined `realCombinedEnvironmentRuntime` 1/1 (11.2 s) with all 10 stages PASS (preflight, setup, fullstack, readiness,
-    materials, config, query, secret, stop, reclamation), `resourcesPreserved:false`. Residue after every suite: none.
+    materials, config, query, secret, stop, reclamation), `resourcesPreserved:false`. Test-owned resources left after every suite: 0.
     The combined `query` stage is a harness PASS of the pinned backend's `/api/db-check`; no separate SQL/HTTP exchange is stored.
   - Earlier combined passes (before P2, `98cab83` + #74): P0-C2F `f4`/`f5`, #74 body (2 runs).
-- Structural items left after real runs, not failures: empty `/run/netns` tmpfs mount, empty iptables tables, the kernel's `dummy0`
-  link after a `pphdb0` was added, the runsc `null-netns` mount per default state root (F-4). The M11 suite creates an
-  empty `/run/peephole` (a production-marker path) that must be removed, provably empty, before the M12 suites.
+- Test-owned resources remaining after the real runs: **0** (no runsc process, loop device, veth/netns, iptables rule, test mount,
+  tenant database or role, run directory or credential file; checked after every suite, before any manual action).
+- Host state that is **not** a test-owned resource and not a failure (kernel or runtime structure, gone after a WSL restart or
+  harmless): an empty `/run/netns` tmpfs mount, empty iptables tables (kernel module state, 0 rules), the kernel's `dummy0` link that
+  appears when a dummy interface is added, and the runsc `null-netns` mount per default state root (F-4; not observed in P4C where
+  the state roots were test-owned).
+- One expected test side effect, removed by hand under a rule: the M11 suite creates an empty `/run/peephole` (a production-marker
+  path) that must be proven empty (no files, no mounts) and removed by exact path before the M12 suites, which refuse it.
 - Real runs use root, one suite at a time, a temporary `ip_forward`, and before/after host snapshots; `wsl-pro` was stopped in
   the P4A static runs. `scripts/gvisor/install-runsc.sh` is fixed (#88, #92); a system-wide install has not been run and needs approval.
 
