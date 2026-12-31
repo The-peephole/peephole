@@ -267,6 +267,33 @@ describeWithPostgres("PostgreSQL integration", () => {
     expect(seen).toHaveLength(3)
     expect(seen[2]).toEqual({ result: "ready" })
 
+    // a queue row from the future (the clock went back): unknown, not 0
+    const skewed = await admit()
+    await database.query(
+      "UPDATE peephole_preview_queue SET created_at = now() + interval '1 hour' WHERE job_id = $1",
+      [skewed.id],
+    )
+    await store.update(
+      skewed.id,
+      (job) => ({ ...job, status: "ready" }),
+      observe,
+    )
+    expect(seen).toHaveLength(4)
+    expect(seen[3]).toEqual({ result: "ready" })
+
+    // the same terminal update without an observer works, and a replay with one measures nothing
+    const quiet = await admit()
+    expect(
+      (await store.update(quiet.id, (job) => ({ ...job, status: "ready" })))
+        .status,
+    ).toBe("ready")
+    await store.update(
+      quiet.id,
+      (job) => ({ ...job, status: "ready" }),
+      observe,
+    )
+    expect(seen).toHaveLength(4)
+
     // an update that throws rolls back and is not observed
     const rejected = await admit()
     await expect(
@@ -278,7 +305,7 @@ describeWithPostgres("PostgreSQL integration", () => {
         observe,
       ),
     ).rejects.toThrow("invalid transition")
-    expect(seen).toHaveLength(3)
+    expect(seen).toHaveLength(4)
     expect((await store.get(rejected.id))?.status).toBe("queued")
   })
 

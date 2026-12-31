@@ -178,6 +178,61 @@ describe("PostgresPreviewJobStore terminal observation", () => {
     }
   })
 
+  it("a measured 0 is a real 0; a negative value is unknown, and the SQL never turns one into the other", async () => {
+    const zero = new Scripted([rows([row(base)]), rows([row(ready, 0)])])
+    const seen = collect()
+    await new PostgresPreviewJobStore(zero).update(
+      base.id,
+      (c) => ({ ...c, status: "ready" }),
+      seen.observer,
+    )
+    expect(seen.seen).toEqual([{ result: "ready", elapsedMs: 0 }])
+    expect(zero.queries[1]?.text).not.toMatch(/GREATEST/i)
+  })
+
+  it("without an observer the UPDATE is the plain one: no queue read, no clock, no elapsed column", async () => {
+    const database = new Scripted([rows([row(base)]), rows([row(ready)])])
+    await new PostgresPreviewJobStore(database).update(base.id, (c) => ({
+      ...c,
+      status: "ready",
+    }))
+    const text = database.queries[1]?.text ?? ""
+    expect(text).toContain("RETURNING *")
+    expect(text).not.toContain("clock_timestamp")
+    expect(text).not.toContain("peephole_preview_queue")
+    expect(text).not.toContain("terminal_elapsed_ms")
+  })
+
+  it("with an observer, only a real active -> terminal update carries the calculation (not progress, not a replay)", async () => {
+    const cases: Array<
+      [StoredPreviewJob["status"], StoredPreviewJob["status"], boolean]
+    > = [
+      ["publishing", "ready", true],
+      ["building", "failed", true],
+      ["publishing", "publishing", false],
+      ["building", "publishing", false],
+      ["ready", "ready", false],
+      ["failed", "failed", false],
+      ["ready", "expired", false],
+    ]
+    for (const [before, after, measured] of cases) {
+      const database = new Scripted([
+        rows([row({ ...base, status: before })]),
+        rows([row({ ...base, status: after })]),
+      ])
+      await new PostgresPreviewJobStore(database).update(
+        base.id,
+        (c) => ({ ...c, status: after }),
+        () => undefined,
+      )
+      const text = database.queries[1]?.text ?? ""
+      expect(text.includes("clock_timestamp"), `${before} -> ${after}`).toBe(
+        measured,
+      )
+      expect(database.queries).toHaveLength(2)
+    }
+  })
+
   it("a failed transition is observed as failed", async () => {
     const failed = { ...base, status: "failed" as const }
     const database = new Scripted([rows([row(base)]), rows([row(failed, 10)])])

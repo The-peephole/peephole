@@ -166,8 +166,15 @@ export class PostgresPreviewJobStore implements PreviewJobStore {
 
       const next = update(toStoredJob(current))
       assertImmutableIdentity(current, next)
-      const persisted = await persistUpdate(client, next)
       const result = terminalTransitionOf(current.status, next.status)
+      // The duration is computed in the UPDATE only when someone observes it and
+      // this update really finishes an active job; otherwise the statement is the
+      // original one, with no extra expression and no clock read.
+      const persisted = await persistUpdate(
+        client,
+        next,
+        onTerminal !== undefined && result !== undefined,
+      )
       if (result) {
         observed = { result, elapsedMs: persisted.elapsedMs }
       }
@@ -185,9 +192,25 @@ export class PostgresPreviewJobStore implements PreviewJobStore {
   }
 }
 
+/**
+ * RETURNING of a terminal update that is observed: the admission-to-terminal
+ * time on the database clock only (the queue row was created with now() in the
+ * admission transaction), taken in the statement that already runs. The raw
+ * value is returned: a negative one (a clock that went back, a queue row from the
+ * future) is not turned into 0 here, the caller treats it as unknown. NULL when
+ * there is no queue row.
+ */
+const ELAPSED_RETURNING = `RETURNING *,
+        (
+          SELECT EXTRACT(EPOCH FROM (clock_timestamp() - queue.created_at)) * 1000
+          FROM peephole_preview_queue AS queue
+          WHERE queue.job_id = peephole_preview_jobs.id
+        )::double precision AS terminal_elapsed_ms`
+
 async function persistUpdate(
   client: SqlExecutor,
   job: StoredPreviewJob,
+  measureElapsed: boolean,
 ): Promise<{ job: StoredPreviewJob; elapsedMs: number | undefined }> {
   const result = await client.query<PreviewJobRow>(
     `
@@ -203,20 +226,7 @@ async function persistUpdate(
           updated_at = $10,
           expires_at = $11
       WHERE id = $1
-      RETURNING *,
-        -- Admission to this terminal state, on the database clock only (the queue
-        -- row was created with now() in the admission transaction). NULL, not 0,
-        -- when there is no queue row; computed in the statement that already runs.
-        CASE
-          WHEN peephole_preview_jobs.status IN ('ready', 'failed') THEN (
-            SELECT GREATEST(
-              0,
-              EXTRACT(EPOCH FROM (clock_timestamp() - queue.created_at)) * 1000
-            )::double precision
-            FROM peephole_preview_queue AS queue
-            WHERE queue.job_id = peephole_preview_jobs.id
-          )
-        END AS terminal_elapsed_ms
+      ${measureElapsed ? ELAPSED_RETURNING : "RETURNING *"}
     `,
     [
       job.id,
