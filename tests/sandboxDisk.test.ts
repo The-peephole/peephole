@@ -1225,6 +1225,8 @@ describe("LoopbackSandboxDiskManager", () => {
         }).readAllocationReservation(),
       ).rejects.toThrow("persistent")
       expect(always).toBe(2)
+    })
+  })
 
   describe("a typed error for the host-disk refusal", () => {
     const hard = MIN_SANDBOX_DISK_LIMIT_BYTES
