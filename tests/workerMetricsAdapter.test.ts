@@ -5,6 +5,7 @@ import {
   WORKER_METRIC_DEFINITIONS,
   WORKER_DURATION_BUCKETS_SECONDS,
   selfMetricDefinitions,
+  httpMetricDefinitions,
 } from "../services/observability/metricsCatalogue"
 import {
   MAX_OUTPUT_BYTES,
@@ -101,11 +102,11 @@ describe("catalogue", () => {
   it("has the documented number of series and respects the cap", () => {
     const doc = readFileSync("docs/METRICS_DESIGN.md", "utf8")
     const marker =
-      /<!-- series-count m1=(\d+) m2=(\d+) full-v1=(\d+) cap=(\d+) -->/.exec(
+      /<!-- series-count m1=(\d+) m2=(\d+) m3=(\d+) full-v1=(\d+) cap=(\d+) -->/.exec(
         doc,
       )
     expect(marker).not.toBeNull()
-    const [, m1, m2, full, cap] = (marker ?? []).map(Number)
+    const [, m1, m2, m3, full, cap] = (marker ?? []).map(Number)
     expect(computeSeriesCount(WORKER_METRIC_DEFINITIONS)).toBe(151)
     expect(computeSeriesCount(WORKER_METRIC_DEFINITIONS)).toBe(m1)
     // M2 adds the module's own four series (three counters and build_info)
@@ -116,6 +117,15 @@ describe("catalogue", () => {
       ]),
     ).toBe(155)
     expect(m2).toBe(155)
+    // M3 adds the HTTP and admission series (198)
+    expect(
+      computeSeriesCount([
+        ...selfMetricDefinitions("0.3.1"),
+        ...httpMetricDefinitions(),
+        ...WORKER_METRIC_DEFINITIONS,
+      ]),
+    ).toBe(353)
+    expect(m3).toBe(353)
     expect(cap).toBe(MAX_SERIES)
     expect(full).toBeLessThanOrEqual(MAX_SERIES)
     expect(full).toBeGreaterThanOrEqual(m1 as number)

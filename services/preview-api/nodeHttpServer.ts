@@ -6,6 +6,7 @@ import {
   type ServerResponse,
 } from "node:http"
 import type { AddressInfo } from "node:net"
+import { performance } from "node:perf_hooks"
 
 import type { PreviewApiErrorCode, PreviewRequester } from "../../types/preview"
 import type { PreviewHttpRequest, PreviewHttpResponse } from "./http"
@@ -18,6 +19,30 @@ const DEFAULT_REQUEST_TIMEOUT_MS = 15_000
 export type PreviewHttpHandler = (
   request: PreviewHttpRequest,
 ) => Promise<PreviewHttpResponse>
+
+/**
+ * Port for request metrics (docs/METRICS_DESIGN.md, M3). Optional: when it is
+ * absent the server attaches nothing to a request. For every request exactly
+ * one of `completed` (the response was handed to the socket, with the status
+ * the server wrote) or `aborted` (the connection closed first, no response
+ * completed) follows `started`. Implementations must not throw; the server
+ * also guards every call, so a failing observer cannot change a response.
+ */
+export interface HttpRequestObserver {
+  started(): void
+  completed(info: {
+    readonly method: string | undefined
+    readonly url: string | undefined
+    readonly status: number
+    /**
+     * Monotonic seconds, or undefined when it could not be measured (a clock
+     * that threw, returned a non-finite value or went backwards). Never a
+     * made-up 0: the response is still counted, the duration is not.
+     */
+    readonly durationSeconds: number | undefined
+  }): void
+  aborted(): void
+}
 
 export interface NodePreviewApiServerOptions {
   handlePreviewRequest: PreviewHttpHandler
@@ -36,6 +61,9 @@ export interface NodePreviewApiServerOptions {
   isReady?: () => boolean | Promise<boolean>
   maxBodyBytes?: number
   requestTimeoutMs?: number
+  httpObserver?: HttpRequestObserver
+  /** Monotonic milliseconds; tests only. Defaults to performance.now. */
+  monotonicNow?: () => number
 }
 
 export interface ListenOptions {
@@ -59,7 +87,10 @@ export class NodePreviewApiServer {
       throw new Error("Preview API request timeout must be a positive integer.")
     }
 
+    const observer = options.httpObserver
+    const monotonicNow = options.monotonicNow ?? (() => performance.now())
     this.server = createServer((request, response) => {
+      if (observer) observeRequest(observer, monotonicNow, request, response)
       void this.handle(request, response, maxBodyBytes)
     })
     this.server.requestTimeout = requestTimeoutMs
@@ -199,6 +230,59 @@ export class NodePreviewApiServer {
       )
     }
   }
+}
+
+/** Attaches the metrics observer to one request; never throws, never alters the response. */
+function observeRequest(
+  observer: HttpRequestObserver,
+  now: () => number,
+  request: IncomingMessage,
+  response: ServerResponse,
+): void {
+  // Reading the clock is separate from tracking the request: a clock failure
+  // costs only the duration, never the in-flight release or the count.
+  const readClock = (): number | undefined => {
+    try {
+      const value = now()
+      return Number.isFinite(value) ? value : undefined
+    } catch {
+      return undefined
+    }
+  }
+  const startedAt = readClock()
+  try {
+    observer.started()
+  } catch {
+    return
+  }
+  let settled = false
+  const settle = (completed: boolean): void => {
+    // exactly one release, whichever of finish/close comes first (or both)
+    if (settled) return
+    settled = true
+    try {
+      if (!completed) {
+        observer.aborted()
+        return
+      }
+      const endedAt = readClock()
+      observer.completed({
+        method: request.method,
+        url: request.url,
+        status: response.statusCode,
+        durationSeconds:
+          startedAt !== undefined &&
+          endedAt !== undefined &&
+          endedAt >= startedAt
+            ? (endedAt - startedAt) / 1000
+            : undefined,
+      })
+    } catch {
+      // metrics never affect the response
+    }
+  }
+  response.once("finish", () => settle(true))
+  response.once("close", () => settle(false))
 }
 
 function sendRedirect(response: ServerResponse, location: string): void {

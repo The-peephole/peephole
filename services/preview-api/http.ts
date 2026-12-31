@@ -1,5 +1,6 @@
 import type {
   CreatePreviewJobRequest,
+  PreviewApiErrorCode,
   PreviewRequester,
 } from "../../types/preview"
 import { PreviewControlError } from "./errors"
@@ -19,33 +20,75 @@ export interface PreviewHttpResponse {
   body: unknown
 }
 
+/**
+ * What one `POST /v1/preview-jobs` admission decided (docs/METRICS_DESIGN.md
+ * 6.3): a job was created (`created_miss`: it must be built, `created_hit`:
+ * it was born ready from the artifact cache), the request repeated an earlier
+ * Idempotency-Key (`replay`, nothing created), or it failed with an API error
+ * code. One outcome per request that reaches this handler.
+ */
+export type PreviewAdmissionOutcome =
+  "created_miss" | "created_hit" | "replay" | PreviewApiErrorCode
+
+/** Port for admission metrics. Optional; must not throw (the handler also guards it). */
+export interface PreviewAdmissionObserver {
+  record(outcome: PreviewAdmissionOutcome): void
+}
+
+export interface PreviewHttpHandlerOptions {
+  admission?: PreviewAdmissionObserver
+}
+
 export function createPreviewHttpHandler(
   controlPlane: PreviewControlPlane,
+  handlerOptions: PreviewHttpHandlerOptions = {},
 ): (request: PreviewHttpRequest) => Promise<PreviewHttpResponse> {
+  const admission = handlerOptions.admission
+  const report = (outcome: PreviewAdmissionOutcome): void => {
+    try {
+      admission?.record(outcome)
+    } catch {
+      // metrics never change the admission result
+    }
+  }
   return async (request) => {
     try {
       if (request.method === "POST" && request.path === "/v1/preview-jobs") {
-        const body = parseCreateRequest(request.body)
-        const idempotencyKey = getHeader(request.headers, "idempotency-key")
+        let outcome: PreviewAdmissionOutcome | undefined
+        try {
+          const body = parseCreateRequest(request.body)
+          const idempotencyKey = getHeader(request.headers, "idempotency-key")
 
-        if (!idempotencyKey) {
-          throw new PreviewControlError(
-            "INVALID_REQUEST",
-            "Idempotency-Key header is required.",
-            400,
+          if (!idempotencyKey) {
+            throw new PreviewControlError(
+              "INVALID_REQUEST",
+              "Idempotency-Key header is required.",
+              400,
+            )
+          }
+
+          const result = await controlPlane.create(
+            body,
+            idempotencyKey,
+            request.requester,
           )
+          outcome = !result.created
+            ? "replay"
+            : result.job.cacheStatus === "hit"
+              ? "created_hit"
+              : "created_miss"
+
+          return jsonResponse(
+            result.created && result.job.cacheStatus === "miss" ? 202 : 200,
+            result,
+          )
+        } catch (error) {
+          outcome =
+            error instanceof PreviewControlError ? error.code : "INTERNAL_ERROR"
+          throw error
+        } finally {
+          if (outcome !== undefined && admission !== undefined) report(outcome)
         }
-
-        const result = await controlPlane.create(
-          body,
-          idempotencyKey,
-          request.requester,
-        )
-
-        return jsonResponse(
-          result.created && result.job.cacheStatus === "miss" ? 202 : 200,
-          result,
-        )
       }
 
       const jobMatch = request.path.match(

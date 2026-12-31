@@ -1,4 +1,16 @@
 import { WORKER_METRICS_DURATION_BUCKETS_MS } from "../preview-worker/workerMetrics"
+import {
+  ADMISSION,
+  ADMISSION_FAMILIES,
+  ADMISSION_RESULTS,
+  HTTP_DURATION,
+  HTTP_DURATION_BUCKETS_SECONDS,
+  HTTP_IN_FLIGHT,
+  HTTP_REQUESTS,
+  HTTP_ROUTES,
+  HTTP_STATUS_CLASSES,
+  HTTP_TIMED_ROUTES,
+} from "./httpMetrics"
 import type { MetricDefinition } from "./metricsRegistry"
 
 /**
@@ -153,6 +165,47 @@ export function selfMetricDefinitions(
       type: "gauge",
       help: "Constant 1 labelled with the package version.",
       labels: [{ name: "version", values: [safeVersionLabel(version)] }],
+    },
+  ])
+}
+
+/**
+ * M3: HTTP request and admission series (docs/METRICS_DESIGN.md 6.3), 198 series:
+ * 13 routes x 4 status classes, 11 timed routes x (9 bounds + 3) histogram lines,
+ * one gauge, 13 admission results. Every label value is a literal from
+ * `httpMetrics.ts`, so no request can create a series.
+ */
+export function httpMetricDefinitions(): readonly MetricDefinition[] {
+  return Object.freeze([
+    {
+      name: HTTP_REQUESTS,
+      type: "counter",
+      help: "HTTP responses completed by the preview API, by fixed route and status class.",
+      labels: [
+        { name: "route", values: HTTP_ROUTES },
+        { name: "status_class", values: HTTP_STATUS_CLASSES },
+      ],
+    },
+    {
+      name: HTTP_DURATION,
+      type: "histogram",
+      help: "Seconds from request start to the completed response, by fixed route.",
+      labels: [{ name: "route", values: HTTP_TIMED_ROUTES }],
+      buckets: HTTP_DURATION_BUCKETS_SECONDS,
+    },
+    {
+      name: HTTP_IN_FLIGHT,
+      type: "gauge",
+      help: "Requests currently being handled by the preview API.",
+    },
+    {
+      name: ADMISSION,
+      type: "counter",
+      help: "Outcomes of preview job admission requests, by family and result.",
+      labels: [
+        { name: "family", values: ADMISSION_FAMILIES },
+        { name: "result", values: ADMISSION_RESULTS },
+      ],
     },
   ])
 }

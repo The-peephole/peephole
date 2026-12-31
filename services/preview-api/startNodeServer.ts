@@ -5,6 +5,7 @@ import type { PreviewRequester } from "../../types/preview"
 import type { PreviewControlPlane } from "./controlPlane"
 import {
   createPreviewHttpHandler,
+  type PreviewAdmissionObserver,
   type PreviewHttpRequest,
   type PreviewHttpResponse,
 } from "./http"
@@ -12,7 +13,10 @@ import {
   GITHUB_GATEWAY_PATH,
   disabledGitHubGatewayResponse,
 } from "./githubGateway"
-import { NodePreviewApiServer } from "./nodeHttpServer"
+import {
+  NodePreviewApiServer,
+  type HttpRequestObserver,
+} from "./nodeHttpServer"
 import type { IssuedPreviewSession } from "./previewSession"
 import type { PreviewApiServerConfig } from "./serverConfig"
 import type { FullStackPreviewControlPlane } from "../fullstack-preview-api/controlPlane"
@@ -38,6 +42,9 @@ export interface StartNodePreviewApiOptions {
     body: unknown,
   ) => Promise<IssuedPreviewSession>
   isReady: () => boolean | Promise<boolean>
+  /** Optional metrics ports (M3); absent when metrics are off. */
+  httpObserver?: HttpRequestObserver
+  admissionObserver?: PreviewAdmissionObserver
 }
 
 export interface RunningNodePreviewApi {
@@ -48,7 +55,9 @@ export interface RunningNodePreviewApi {
 export async function startNodePreviewApi(
   options: StartNodePreviewApiOptions,
 ): Promise<RunningNodePreviewApi> {
-  const handlePreviewRequest = createPreviewHttpHandler(options.controlPlane)
+  const handlePreviewRequest = createPreviewHttpHandler(options.controlPlane, {
+    admission: options.admissionObserver,
+  })
   const handleFullStackRequest = options.fullStackControlPlane
     ? createFullStackPreviewHttpHandler(options.fullStackControlPlane)
     : undefined
@@ -68,6 +77,7 @@ export async function startNodePreviewApi(
     completeGitHubAuth: options.completeGitHubAuth,
     issueSession: options.issueSession,
     isReady: options.isReady,
+    httpObserver: options.httpObserver,
     maxBodyBytes: options.config.maxBodyBytes,
     requestTimeoutMs: options.config.requestTimeoutMs,
   })

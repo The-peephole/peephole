@@ -212,6 +212,18 @@ confirmed in milestone M3.) `/healthz` and `/readyz` are counted like any route;
 (`RATE_LIMITED`, `UNSUPPORTED_REPOSITORY`, `UPSTREAM_UNAVAILABLE`, `INVALID_REQUEST`, `UNAUTHORIZED`, `FORBIDDEN`, `NOT_FOUND`, `CONFLICT`, `INTERNAL_ERROR`,
 `INVALID_TRANSITION`). The count of requests turned away by quota is therefore `result="RATE_LIMITED"`; no requester is named.
 
+#### 6.3.1 M3 as implemented (HTTP and admission)
+
+- **Where it hooks:** `NodePreviewApiServer` takes an optional `HttpRequestObserver` (`started`, then exactly one of `completed` or `aborted`); the static control plane's HTTP handler takes an optional `PreviewAdmissionObserver`. Both are `undefined` unless `PEEPHOLE_METRICS=1` was accepted, in which case the server attaches **nothing** to a request and the handler skips the branch. The wiring is `composeMetricsRuntime` (before the API starts) `->` `httpObserver: metrics.http`, `admissionObserver: metrics.admission`.
+- **Route** is chosen at completion from the method and the *shape* of the pathname (the same `new URL(...).pathname` the server routes on; the query string and fragment are never read). Anything else, including a known path with a different method, a malformed URL and `/metrics`, is `other`. The shapes mirror the handlers' own; `tests/httpMetrics.test.ts` compares them with the real predicates.
+- **Status class** is the status the server actually wrote (`response.statusCode` at `finish`), 2xx-5xx. A readiness 503 is `5xx` on `readyz`; authentication's 401 is `4xx` on the route being asked (authentication runs before routing, see 11.5).
+- **A request that never completes a response is not counted as a response.** If the connection closes before the response finished (client abort, socket error, timeout), only the in-flight gauge goes back; it is not added to `requests_total` or the histogram, and it is never recorded as 2xx. There is no "aborted" series in this catalogue; whether one is worth its 1-13 series is an open question for a later milestone (it would change the budget in 8.1). The release is guarded to happen once and the gauge never goes below 0.
+- **A clock failure costs only the duration.** The two clock reads are separate from tracking: if a read throws, is not finite or the end is before the start, the response is still counted, the in-flight release still happens exactly once (a once-guard over `finish`/`close`), and the histogram gets **no** observation for it (never a made-up 0 ms); the API response is untouched.
+- **Duration** is measured with `performance.now()` (monotonic) from the request listener to `finish`; `healthz` and `readyz` are counted but not timed. A recorded value is not a promise about what the client saw (it ends when the response was handed to the socket).
+- **Admission is counted in the static create handler**, once per `POST /v1/preview-jobs` that reaches it, with `family="static"`: `created_miss` (a new job that must be built, HTTP 202; this includes a job whose enqueue failed and was marked failed, because a job record was created), `created_hit` (a new job born ready from the artifact cache), `replay` (the Idempotency-Key was seen before, or lost the create race; nothing was created, no quota consumed) or the API error code (`INVALID_REQUEST` covers a missing key and a malformed body, `RATE_LIMITED`, `UNSUPPORTED_REPOSITORY`, `UPSTREAM_UNAVAILABLE`, `CONFLICT`, `INTERNAL_ERROR` for any non-control error). A request refused earlier (authentication 401, body too large) is an HTTP count only. `UNAUTHORIZED`, `FORBIDDEN`, `NOT_FOUND` and `INVALID_TRANSITION` cannot be raised by the create path: those four series exist and stay 0. Gets and cancels are not admission. The full-stack and backend control planes are not instrumented (static only in v1), and `createForOrchestration` (the worker-side child creation) is not a public admission and is not counted.
+- **HTTP requests and jobs are different numbers**: N requests to the create route yield at most N admission results, and the sum of `created_miss` and `created_hit` is the number of jobs created.
+- **Failure isolation:** every observer call is wrapped (`observeRequest`, `report`), the registry returns `false` instead of throwing, and the observers do no I/O and add no `await`. A throwing observer leaves responses byte-identical (tests). Isolation limits stay those of section 9.
+
 ### 6.4 Shared state from PostgreSQL (`peephole_shared_`, read by the collector)
 
 | Metric | Type | Labels | Query shape (bounded, indexed) | Cost note |
@@ -319,7 +331,7 @@ histogram uses its own 9 bounds (12 lines per combination).
 | **Total of the full v1 catalogue** | **567** | **348** | |
 | Cumulative after M1 / M2 / M3 / M4 / M5 / M6 | 151 / 155 / 353 / 442 / 476 / 567 | | |
 
-<!-- series-count m1=151 m2=155 full-v1=567 cap=600 -->
+<!-- series-count m1=151 m2=155 m3=353 full-v1=567 cap=600 -->
 
 Findings:
 
@@ -418,6 +430,8 @@ Rules:
 | listener `'error'` while running | **Policy: record and continue.** One fixed log line (`code=<errno>`, at most once per process). The listener is neither closed, disabled nor restarted by this module, so whether it still serves depends on what Node does after that error; no stronger guarantee is claimed. The product is unaffected | none | `metricsServer.test.ts`, `metricsRuntime.test.ts` |
 | stalled, slow, oversized or many clients | cut off by timeouts and limits; other scrapes and the product are not affected | `stop()` is bounded (about 2 s) and closes held connections | `metricsServer.test.ts` |
 | `/healthz`, `/readyz` | byte-identical answers with metrics off, on, failing and with a held connection; `/metrics` on the API port is 404 | none | `metricsRuntime.test.ts` "do not change" |
+| request/admission observer throws or the registry rejects a value | the response is unchanged (observer calls are guarded); the value is dropped | none | `httpMetricsServer.test.ts` "recording failures", `admissionMetrics.test.ts` |
+| client disconnects mid-request, handler throws, many aborted requests | in-flight returns to exactly 0 once per request; no response is counted for an aborted one; an exception that the server answers with 500 is a counted 5xx | none | `httpMetricsServer.test.ts` "in-flight and aborted requests" |
 | shutdown | the listener is closed right after the final worker snapshot and before the API stops; the port is free again; `stop()` is idempotent | bounded, never throws | `metricsRuntime.test.ts`, `productionMetricsWiring.test.ts` |
 
 Not isolated, as section 9 says: the listener shares the event loop, heap and CPU of the product process (measured in `docs/METRICS_M2_MEASUREMENTS.md`).

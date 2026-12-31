@@ -252,8 +252,9 @@ export interface ExpositionFacts {
 }
 
 const EXPOSITION_TYPE = "text/plain; version=0.0.4; charset=utf-8"
-const EXPECTED_SAMPLES = 155
-const EXPECTED_FAMILIES = 16
+/** M3 catalogue: 12 worker families + 4 own + 4 HTTP/admission families, 353 series. */
+const EXPECTED_SAMPLES = 353
+const EXPECTED_FAMILIES = 20
 
 /** Judges the text with the strict parser, never with the formatter's own view. */
 export function inspectExposition(

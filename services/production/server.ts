@@ -346,7 +346,24 @@ async function main(): Promise<void> {
     ].filter((check): check is ReadinessCheck => check !== undefined),
   })
 
+  // Metrics (docs/METRICS_DESIGN.md, M2/M3): composed here so the API can be handed
+  // the request observers; only the listener is started later. Off unless
+  // PEEPHOLE_METRICS=1: then the observers are undefined and nothing is attached.
+  const metrics = composeMetricsRuntime({
+    env: process.env,
+    otherPorts: [
+      apiConfig.port,
+      productionConfig.artifactPort,
+      productionConfig.artifactTlsAskPort,
+    ],
+    workerMetrics: workerObservability.metrics,
+    version: readPackageVersion,
+    log: (line) => console.log(line),
+  })
+
   const api = await startNodePreviewApi({
+    httpObserver: metrics.http,
+    admissionObserver: metrics.admission,
     controlPlane: composition.controlPlane,
     fullStackControlPlane: fullStackComposition.controlPlane,
     githubGateway: githubGateway
@@ -453,20 +470,8 @@ async function main(): Promise<void> {
     `[peephole] TLS ask listening on http://${tlsAskAddress.host}:${String(tlsAskAddress.port)}/check (loopback only)`,
   )
 
-  // Metrics endpoint (docs/METRICS_DESIGN.md, M2): off unless PEEPHOLE_METRICS=1,
-  // loopback only, never a condition of this server starting or stopping:
-  // composeMetricsRuntime, start() and stop() do not throw.
-  const metrics = composeMetricsRuntime({
-    env: process.env,
-    otherPorts: [
-      apiConfig.port,
-      productionConfig.artifactPort,
-      productionConfig.artifactTlsAskPort,
-    ],
-    workerMetrics: workerObservability.metrics,
-    version: readPackageVersion,
-    log: (line) => console.log(line),
-  })
+  // Metrics listener (composed before the API, see above): never a condition of this
+  // server starting or stopping; start(), stop() do not throw.
   // not awaited: start() is bounded, never rejects, and a shutdown during it
   // is handled by metrics.stop(); the server's own start-up never waits for it
   void metrics.start()

@@ -1,6 +1,10 @@
+import { createHttpMetrics } from "./httpMetrics"
 import { readMetricsConfig, METRICS_BIND_HOST } from "./metricsConfig"
+import type { HttpRequestObserver } from "../preview-api/nodeHttpServer"
+import type { PreviewAdmissionObserver } from "../preview-api/http"
 import {
   WORKER_METRIC_DEFINITIONS,
+  httpMetricDefinitions,
   safeVersionLabel,
   selfMetricDefinitions,
 } from "./metricsCatalogue"
@@ -39,6 +43,9 @@ import type { WorkerMetrics } from "../preview-worker/workerMetrics"
  */
 
 export interface MetricsRuntime {
+  /** Observers for the preview API (M3); undefined when metrics are off, so nothing is attached. */
+  readonly http: HttpRequestObserver | undefined
+  readonly admission: PreviewAdmissionObserver | undefined
   readonly enabled: boolean
   readonly listening: boolean
   start(): Promise<void>
@@ -60,6 +67,8 @@ export interface MetricsRuntimeOptions {
 }
 
 const INERT: MetricsRuntime = Object.freeze({
+  http: undefined,
+  admission: undefined,
   enabled: false,
   listening: false,
   start: () => Promise.resolve(),
@@ -85,9 +94,10 @@ export function composeMetricsRuntime(
     }
 
     const version = safeVersionLabel(options.version())
-    const own = selfMetricDefinitions(version)
+    const own = [...selfMetricDefinitions(version), ...httpMetricDefinitions()]
     const registry = createMetricsRegistry(own)
     registry.set("peephole_build_info", { version }, 1)
+    const httpMetrics = createHttpMetrics(registry)
     const renderer = createMetricsRenderer([
       ...own,
       ...WORKER_METRIC_DEFINITIONS,
@@ -126,6 +136,8 @@ export function composeMetricsRuntime(
     })
 
     return {
+      http: httpMetrics.http,
+      admission: httpMetrics.admission,
       enabled: true,
       get listening() {
         return server.listening
