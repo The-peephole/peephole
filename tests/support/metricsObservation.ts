@@ -339,3 +339,43 @@ export function classifyStatus(
 export function metricsLogLines(lines: readonly string[]): string[] {
   return lines.filter((line) => line.startsWith("[peephole] metrics"))
 }
+
+/**
+ * The API port must never serve the exposition. Judged on content, not on "not
+ * 200": the real API answers an unauthenticated request to any non-public path
+ * with 401 (authentication runs before routing), so /metrics must be answered
+ * exactly as an unregistered path is (same status, content type and body), as
+ * JSON, and must not look like an exposition. See
+ * tests/apiPortMetricsExposure.test.ts, which pins the real router and
+ * authentication order in portable tests.
+ */
+export function classifyApiPortNoExposition(
+  metrics: RawResponse | null,
+  unregistered: RawResponse | null,
+): Observation {
+  if (metrics === null || unregistered === null)
+    return inconclusive("API_PORT_NO_RESPONSE")
+  if (
+    /^# (HELP|TYPE) /m.test(metrics.body) ||
+    metrics.body.includes("peephole_") ||
+    /text\/plain/i.test(metrics.contentType ?? "")
+  )
+    return fail("API_PORT_SERVES_EXPOSITION", { status: metrics.status })
+  if (!/application\/json/i.test(metrics.contentType ?? ""))
+    return fail("API_PORT_NOT_JSON", { status: metrics.status })
+  if (
+    metrics.status !== unregistered.status ||
+    metrics.contentType !== unregistered.contentType ||
+    metrics.body !== unregistered.body
+  )
+    return fail("API_PORT_METRICS_DIFFERS_FROM_UNREGISTERED", {
+      status: metrics.status,
+      otherStatus: unregistered.status,
+    })
+  return [401, 404].includes(metrics.status)
+    ? pass("API_PORT_NO_EXPOSITION_SAME_AS_UNREGISTERED", {
+        status: metrics.status,
+        identicalBody: true,
+      })
+    : fail("API_PORT_UNEXPECTED_STATUS", { status: metrics.status })
+}

@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it } from "vitest"
 import { composeMetricsRuntime } from "../services/observability/metricsRuntime"
 import { createWorkerMetrics } from "../services/preview-worker/workerMetrics"
 import {
+  classifyApiPortNoExposition,
   classifyBinding,
   classifyCounterProgress,
   classifyNoListener,
@@ -239,5 +240,68 @@ describe("against the real metrics listener", () => {
     const free = (holder.address() as net.AddressInfo).port
     await new Promise<void>((resolve) => holder.close(() => resolve()))
     expect(await connectOutcome("127.0.0.1", free)).toBe("refused")
+  })
+})
+
+describe("API port: no exposition, judged on content", () => {
+  const json = "application/json; charset=utf-8"
+  const unauth = {
+    status: 401,
+    contentType: json,
+    body: '{"error":{"code":"UNAUTHORIZED","message":"x"}}',
+  }
+  it("passes when /metrics is answered exactly as an unregistered path (401 or 404, JSON)", () => {
+    expect(classifyApiPortNoExposition(unauth, { ...unauth }).verdict).toBe(
+      "PASS",
+    )
+    const notFound = {
+      status: 404,
+      contentType: json,
+      body: '{"error":{"code":"NOT_FOUND"}}',
+    }
+    expect(classifyApiPortNoExposition(notFound, { ...notFound }).verdict).toBe(
+      "PASS",
+    )
+  })
+  it("fails on an exposition even though it is a 200, or one that is not a 200", () => {
+    const exposition = {
+      status: 200,
+      contentType: "text/plain; version=0.0.4; charset=utf-8",
+      body: "# TYPE peephole_x counter\npeephole_x 1\n",
+    }
+    expect(classifyApiPortNoExposition(exposition, unauth).code).toBe(
+      "API_PORT_SERVES_EXPOSITION",
+    )
+    expect(
+      classifyApiPortNoExposition({ ...exposition, status: 500 }, unauth)
+        .verdict,
+    ).toBe("FAIL")
+    expect(
+      classifyApiPortNoExposition(
+        { ...unauth, body: "peephole_metrics_scrapes_total 1" },
+        unauth,
+      ).verdict,
+    ).toBe("FAIL")
+  })
+  it("fails when /metrics differs from an unregistered path, is not JSON, has an odd status, or nothing came back", () => {
+    expect(
+      classifyApiPortNoExposition({ ...unauth, status: 404 }, unauth).code,
+    ).toBe("API_PORT_METRICS_DIFFERS_FROM_UNREGISTERED")
+    expect(
+      classifyApiPortNoExposition({ ...unauth, body: "{}" }, unauth).code,
+    ).toBe("API_PORT_METRICS_DIFFERS_FROM_UNREGISTERED")
+    expect(
+      classifyApiPortNoExposition(
+        { ...unauth, contentType: "text/html" },
+        { ...unauth, contentType: "text/html" },
+      ).code,
+    ).toBe("API_PORT_NOT_JSON")
+    const odd = { ...unauth, status: 418 }
+    expect(classifyApiPortNoExposition(odd, odd).code).toBe(
+      "API_PORT_UNEXPECTED_STATUS",
+    )
+    expect(classifyApiPortNoExposition(null, unauth).verdict).toBe(
+      "INCONCLUSIVE",
+    )
   })
 })

@@ -68,6 +68,7 @@ import {
   type UnverifiedChild,
 } from "./support/serverCrashHarness"
 import {
+  classifyApiPortNoExposition,
   classifyBinding,
   classifyCounterProgress,
   classifyNoListener,
@@ -526,10 +527,9 @@ describe.skipIf(!realServerReadinessEnabled(process.env))(
             ),
           )
           await observe("ON_API_PORT_NO_METRICS", async () =>
-            classifyStatus(
+            classifyApiPortNoExposition(
               await rawGet(ports.api, { path: "/metrics" }),
-              404,
-              "ON_API_PORT_METRICS_404",
+              await rawGet(ports.api, { path: "/v1/not-a-registered-route" }),
             ),
           )
           await scrapeSeries("ON_IDLE", 4)
