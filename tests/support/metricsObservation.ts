@@ -272,15 +272,16 @@ export interface ExpositionFacts {
 
 const EXPOSITION_TYPE = "text/plain; version=0.0.4; charset=utf-8"
 /**
- * M4 catalogue: 39 families (12 worker, 4 own, 4 HTTP/admission, 19 collector
- * and state). Samples: counters and event-recorded series are always present
- * (362 with no collector value yet: 151 worker + 4 own + 198 HTTP and admission
- * + 9 collector run counters); gauges the collectors have not set (or that are
- * stale) are omitted, never zero, up to the 423 of the full catalogue.
+ * M5 catalogue: 49 families (12 worker, 4 own, 4 HTTP/admission, 19 collector
+ * and state, 10 host and maintenance). Samples: counters and event-recorded
+ * series are always present (397 with no collector value yet: 151 worker + 4
+ * own + 198 HTTP and admission + 15 collector run counters + 29 host counters);
+ * gauges the collectors have not set (or that are stale) are omitted, never
+ * zero, up to the 471 of the full catalogue.
  */
-const EXPECTED_FAMILIES = 39
-const MIN_SAMPLES = 362
-const MAX_SAMPLES = 423
+const EXPECTED_FAMILIES = 49
+const MIN_SAMPLES = 397
+const MAX_SAMPLES = 471
 
 /** Judges the text with the strict parser, never with the formatter's own view. */
 export function inspectExposition(

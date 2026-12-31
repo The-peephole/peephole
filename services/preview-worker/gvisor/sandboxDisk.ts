@@ -122,6 +122,13 @@ export interface SandboxDiskManager {
    * test doubles need not implement it.
    */
   readAllocationReservation?(): Promise<AllocationReservation>
+  /**
+   * The same decision as hasAdmissionHeadroom, but a failure to read is an
+   * error, not "no headroom": it answers false only when the admission rule
+   * itself refuses (InsufficientHostDiskSpaceError), true when it admits, and
+   * rejects when it could not decide. For metrics, where unknown must not be 0.
+   */
+  readAdmissionHeadroom?(expectedOutsideBytes?: number): Promise<boolean>
 }
 
 export interface AllocationReservation {
@@ -279,26 +286,45 @@ export class LoopbackSandboxDiskManager implements SandboxDiskManager {
     // one retry decides; a persistent error still answers false.
     for (let attempt = 0; attempt < 2; attempt += 1) {
       try {
-        assertNonNegativeBytes(
-          "expected outside allocation",
-          expectedOutsideBytes,
-        )
-        const bundlesRoot = await realpath(this.bundlesRootDir)
-        const reserved = await this.sumReservedOutsideBytes()
-        await assertFreeSpace(
-          bundlesRoot,
-          this.hardLimitBytes +
-            this.minimumHostReserveBytes +
-            expectedOutsideBytes +
-            reserved,
-          this.statFilesystem,
-        )
+        await this.checkAdmissionHeadroom(expectedOutsideBytes)
         return true
       } catch {
         // retry once, then fail closed
       }
     }
     return false
+  }
+
+  /** See SandboxDiskManager.readAdmissionHeadroom: same check, unknown stays unknown. */
+  async readAdmissionHeadroom(expectedOutsideBytes = 0): Promise<boolean> {
+    let lastError: unknown
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      try {
+        await this.checkAdmissionHeadroom(expectedOutsideBytes)
+        return true
+      } catch (error) {
+        if (isInsufficientHostDiskSpace(error)) return false
+        lastError = error
+      }
+    }
+    throw lastError
+  }
+
+  /** The admission requirement itself; throws when it is not met or cannot be read. */
+  private async checkAdmissionHeadroom(
+    expectedOutsideBytes: number,
+  ): Promise<void> {
+    assertNonNegativeBytes("expected outside allocation", expectedOutsideBytes)
+    const bundlesRoot = await realpath(this.bundlesRootDir)
+    const reserved = await this.sumReservedOutsideBytes()
+    await assertFreeSpace(
+      bundlesRoot,
+      this.hardLimitBytes +
+        this.minimumHostReserveBytes +
+        expectedOutsideBytes +
+        reserved,
+      this.statFilesystem,
+    )
   }
 
   /**

@@ -27,7 +27,13 @@ import type { LabelValues, MetricsRegistry } from "./metricsRegistry"
  *   waits for it only for a bounded time and never throws.
  */
 
-export const COLLECTOR_NAMES = ["shared_db", "process", "readiness"] as const
+export const COLLECTOR_NAMES = [
+  "shared_db",
+  "host_sandbox",
+  "host_network",
+  "process",
+  "readiness",
+] as const
 export type CollectorName = (typeof COLLECTOR_NAMES)[number]
 
 export const COLLECTOR_LAST_SUCCESS =

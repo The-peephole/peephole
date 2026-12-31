@@ -18,7 +18,11 @@ import { VethNatNetworkProvisioner } from "../preview-worker/gvisor/networkNames
 import { NetworkOrphanReaper } from "../preview-worker/gvisor/networkOrphanReaper"
 import { NetworkAllocationRegistry } from "../preview-worker/gvisor/networkAllocationRegistry"
 import { LoopbackSandboxDiskManager } from "../preview-worker/gvisor/sandboxDisk"
-import { NetworkLeaseManager } from "../preview-worker/gvisor/subnetAllocator"
+import {
+  NETWORK_POOL_SIZE,
+  NetworkLeaseManager,
+} from "../preview-worker/gvisor/subnetAllocator"
+import { trackMaintenance } from "../shared/maintenanceObserver"
 import { PreviewWorkerLoop } from "../preview-worker/workerLoop"
 import { expectedJobOutsideBytes } from "../preview-worker/gvisor/gvisorSandboxProvisioner"
 import { composeWorkerObservability } from "./workerObservability"
@@ -245,70 +249,7 @@ async function main(): Promise<void> {
     activityRegistry: networkActivityRegistry,
   })
   const workerObservability = composeWorkerObservability()
-  const worker = composeProductionWorker(composition.controlPlane, {
-    log: workerObservability.sink,
-    baseRootfsImage: productionConfig.baseRootfsImage,
-    bundlesRootDir: productionConfig.bundlesRootDir,
-    runscRootDir: productionConfig.runscRootDir,
-    artifactStorageDir: productionConfig.artifactStorageDir,
-    diskManager,
-    networkProvisioner,
-  })
-  const backendSupervisor = composeProductionBackendRuntime(
-    backendControlPlane,
-    {
-      baseRootfsImage: productionConfig.baseRootfsImage,
-      bundlesRootDir: productionConfig.bundlesRootDir,
-      runscRootDir: productionConfig.runscRootDir,
-      diskManager,
-      networkProvisioner,
-      liveRuntimeRegistry: routing.liveRuntimeRegistry,
-      secretBroker: generatedSecrets.secretBroker,
-      generatedSecretFilesystem: generatedSecrets.filesystem,
-      ...temporaryDatabaseBackendDependencies(temporaryDatabases),
-      ...(userEnvironment.enabled
-        ? {
-            userEnvironmentSource: userEnvironment.broker,
-            userEnvironmentFilesystem: userEnvironment.filesystem,
-          }
-        : {}),
-    },
-  )
-  const fullStackSupervisor = new FullStackPreviewSupervisor(
-    fullStackComposition.controlPlane,
-    composition.controlPlane,
-    composition.artifacts,
-    backendControlPlane,
-    {
-      routingActivator,
-      liveRuntimeResolver: routing.liveRuntimeRegistry,
-    },
-  )
-
-  // Physical orphan cleanup above is authoritative for old process-local
-  // backend resources. Only now may durable parents be terminalized, and
-  // this must finish before any listener can serve a stale ready row.
-  await new FullStackPreviewStartupReconciler(
-    fullStackComposition.store,
-    fullStackComposition.queue,
-    fullStackComposition.controlPlane,
-    composition.controlPlane,
-  ).reconcile()
-
-  const artifactAddress = await routing.artifactHost.listen()
-  const tlsAskAddress = await routing.tlsAskServer.listen()
-
-  const sessionIssuer = new PreviewSessionIssuer(
-    readRequiredSessionSigningSecret(),
-  )
-  const sessionAuth = new PreviewSessionAuth(sessionIssuer)
-  const githubAppOAuth = new GitHubAppOAuth(
-    readGitHubAppOAuthConfig(process.env),
-  )
   const apiConfig = readPreviewApiServerConfig(process.env)
-  // Off unless explicitly enabled; it also self-disables unless the token is
-  // proven public-only (see docs/GITHUB_API_REQUEST_OPTIMIZATION.md).
-  const githubGateway = createConfiguredGitHubGateway(process.env)
   // Readiness (docs/READINESS_DESIGN.md): only the loops constructed below are
   // checked; the trackers are handed to those loops further down.
   const staticActivity = Array.from(
@@ -368,11 +309,89 @@ async function main(): Promise<void> {
         backend: [backendActivity],
         fullstack: [fullStackActivity],
       },
+      // M5 host collectors: read-only views of the objects this process already owns
+      host: {
+        sandbox: {
+          disk: diskManager,
+          expectedOutsideBytes: cachedJobOutsideBytes,
+        },
+        network: {
+          countLeases: async () =>
+            (await networkLeaseManager.listOwnedLeases()).length,
+          poolCapacity: NETWORK_POOL_SIZE,
+        },
+        maintenanceAgeSeconds: () => maintenanceHeartbeat.ageMs() / 1000,
+      },
     },
     version: readPackageVersion,
     log: (line) => console.log(line),
   })
 
+  const worker = composeProductionWorker(composition.controlPlane, {
+    log: workerObservability.sink,
+    baseRootfsImage: productionConfig.baseRootfsImage,
+    bundlesRootDir: productionConfig.bundlesRootDir,
+    runscRootDir: productionConfig.runscRootDir,
+    artifactStorageDir: productionConfig.artifactStorageDir,
+    diskManager,
+    networkProvisioner,
+    sandboxAdmissionObserver: metrics.sandbox,
+  })
+  const backendSupervisor = composeProductionBackendRuntime(
+    backendControlPlane,
+    {
+      baseRootfsImage: productionConfig.baseRootfsImage,
+      bundlesRootDir: productionConfig.bundlesRootDir,
+      runscRootDir: productionConfig.runscRootDir,
+      diskManager,
+      networkProvisioner,
+      sandboxAdmissionObserver: metrics.sandbox,
+      liveRuntimeRegistry: routing.liveRuntimeRegistry,
+      secretBroker: generatedSecrets.secretBroker,
+      generatedSecretFilesystem: generatedSecrets.filesystem,
+      ...temporaryDatabaseBackendDependencies(temporaryDatabases),
+      ...(userEnvironment.enabled
+        ? {
+            userEnvironmentSource: userEnvironment.broker,
+            userEnvironmentFilesystem: userEnvironment.filesystem,
+          }
+        : {}),
+    },
+  )
+  const fullStackSupervisor = new FullStackPreviewSupervisor(
+    fullStackComposition.controlPlane,
+    composition.controlPlane,
+    composition.artifacts,
+    backendControlPlane,
+    {
+      routingActivator,
+      liveRuntimeResolver: routing.liveRuntimeRegistry,
+    },
+  )
+
+  // Physical orphan cleanup above is authoritative for old process-local
+  // backend resources. Only now may durable parents be terminalized, and
+  // this must finish before any listener can serve a stale ready row.
+  await new FullStackPreviewStartupReconciler(
+    fullStackComposition.store,
+    fullStackComposition.queue,
+    fullStackComposition.controlPlane,
+    composition.controlPlane,
+  ).reconcile()
+
+  const artifactAddress = await routing.artifactHost.listen()
+  const tlsAskAddress = await routing.tlsAskServer.listen()
+
+  const sessionIssuer = new PreviewSessionIssuer(
+    readRequiredSessionSigningSecret(),
+  )
+  const sessionAuth = new PreviewSessionAuth(sessionIssuer)
+  const githubAppOAuth = new GitHubAppOAuth(
+    readGitHubAppOAuthConfig(process.env),
+  )
+  // Off unless explicitly enabled; it also self-disables unless the token is
+  // proven public-only (see docs/GITHUB_API_REQUEST_OPTIMIZATION.md).
+  const githubGateway = createConfiguredGitHubGateway(process.env)
   const api = await startNodePreviewApi({
     httpObserver: metrics.http,
     admissionObserver: metrics.admission,
@@ -443,14 +462,38 @@ async function main(): Promise<void> {
   let maintenanceRunning: Promise<void> | undefined
   const maintain = () => {
     if (maintenanceRunning) return
+    // Metrics only watch each task's promise (docs/METRICS_DESIGN.md 6.5): values and
+    // rejections reach Promise.all as before, and with metrics off `track` returns
+    // the very same promise.
+    const track = <T>(
+      task: Parameters<typeof trackMaintenance>[1],
+      promise: Promise<T>,
+      options?: Parameters<typeof trackMaintenance<T>>[3],
+    ) => trackMaintenance(metrics.maintenance, task, promise, options)
+    // The purge swallows its own failure (it logs and returns 0): the same log
+    // line, seen here, is what tells a failed purge from one with nothing to remove.
+    let purgeFailed = false
     maintenanceRunning = Promise.all([
-      orphanReaper.reap(),
-      networkOrphanReaper.reap(),
-      generatedSecrets.orphanReaper.reap(),
-      routing.artifactHost.reap(),
-      runArtifactCachePurge(composition.artifacts),
-      ...temporaryDatabaseMaintenanceTasks(temporaryDatabases),
-      ...userEnvironmentMaintenanceTasks(userEnvironment),
+      track("container", orphanReaper.reap()),
+      track("network", networkOrphanReaper.reap(), { reaped: () => undefined }),
+      track("secret", generatedSecrets.orphanReaper.reap()),
+      track("artifact_host", routing.artifactHost.reap()),
+      track(
+        "cache_purge",
+        runArtifactCachePurge(composition.artifacts, (line) => {
+          purgeFailed = true
+          console.error(line)
+        }),
+        { result: () => (purgeFailed ? "error" : "ok") },
+      ),
+      ...temporaryDatabaseMaintenanceTasks(temporaryDatabases).map(
+        (promise, index) =>
+          track(index === 0 ? "database" : "credential", promise),
+      ),
+      ...userEnvironmentMaintenanceTasks(userEnvironment).map(
+        (promise, index) =>
+          track(index === 0 ? "user_env" : "user_env_sweep", promise),
+      ),
     ])
       .then(() => undefined)
       .catch((error: unknown) =>

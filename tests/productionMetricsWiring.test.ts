@@ -39,8 +39,9 @@ describe("production wiring of the metrics endpoint (server.ts)", () => {
   it("starts after every other listener and stops right after the final snapshot, before the API closes", async () => {
     const source = await read("services/production/server.ts")
     const order = [
-      "await routing.tlsAskServer.listen()",
       "const metrics = composeMetricsRuntime(",
+      "sandboxAdmissionObserver: metrics.sandbox",
+      "await routing.tlsAskServer.listen()",
       "await startNodePreviewApi",
       "void metrics.start()",
       "const shutdown = async",
@@ -171,5 +172,70 @@ describe("the scrape path has no route to the database, the file system or the n
     expect(await read("services/observability/metricsConfig.ts")).toContain(
       'export const METRICS_BIND_HOST = "127.0.0.1" as const',
     )
+  })
+})
+
+describe("production wiring of the M5 host collectors and observers (server.ts)", () => {
+  it("hands the host collectors only read-only views of objects the process already owns", async () => {
+    const source = await read("services/production/server.ts")
+    const compose = source.slice(
+      source.indexOf("composeMetricsRuntime({"),
+      source.indexOf("version: readPackageVersion"),
+    )
+    const squashed = compose.replace(/\s+/g, " ")
+    expect(squashed).toMatch(
+      /sandbox: \{ disk: diskManager, expectedOutsideBytes: cachedJobOutsideBytes,? \}/,
+    )
+    expect(squashed).toMatch(
+      /countLeases: async \(\) => \(await networkLeaseManager\.listOwnedLeases\(\)\)\.length/,
+    )
+    expect(squashed).toContain("poolCapacity: NETWORK_POOL_SIZE")
+    expect(squashed).toContain(
+      "maintenanceAgeSeconds: () => maintenanceHeartbeat.ageMs() / 1000",
+    )
+    // nothing that starts work is passed: no provisioner, reaper, runner, allocator or lease creator
+    for (const forbidden of [
+      "orphanReaper",
+      "networkProvisioner",
+      "createAllocation",
+      "destroyAllocation",
+      "reapRetired",
+      "allocate(",
+    ])
+      expect(compose).not.toContain(forbidden)
+  })
+  it("gives both sandbox provisioners the same admission observer", async () => {
+    const source = await read("services/production/server.ts")
+    expect(
+      source.match(/sandboxAdmissionObserver: metrics\.sandbox,/g),
+    ).toHaveLength(2)
+  })
+  it("tracks every maintenance task by watching its promise, with the same tasks in the same order", async () => {
+    const source = await read("services/production/server.ts")
+    const tick = source.slice(
+      source.indexOf("maintenanceRunning = Promise.all(["),
+      source.indexOf("maintain()\n  const maintenanceTimer"),
+    )
+    const order = [
+      'track("container", orphanReaper.reap())',
+      'track("network", networkOrphanReaper.reap()',
+      'track("secret", generatedSecrets.orphanReaper.reap())',
+      'track("artifact_host", routing.artifactHost.reap())',
+      '"cache_purge"',
+      "temporaryDatabaseMaintenanceTasks(temporaryDatabases)",
+      "userEnvironmentMaintenanceTasks(userEnvironment)",
+    ].map((token) => {
+      const index = tick.indexOf(token)
+      expect(index, token).toBeGreaterThan(-1)
+      return index
+    })
+    expect(order).toEqual([...order].sort((a, b) => a - b))
+    // the cache purge keeps its log line and only notes that it happened
+    expect(tick).toContain("purgeFailed = true")
+    expect(tick).toContain("console.error(line)")
+    expect(tick).toContain("{ reaped: () => undefined }")
+    // the tick's own handling is unchanged
+    expect(tick).toContain("cleanup failed; will retry")
+    expect(tick).toContain("maintenanceHeartbeat.tickFinished()")
   })
 })

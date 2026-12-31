@@ -1345,6 +1345,72 @@ describe("LoopbackSandboxDiskManager", () => {
       ).rejects.toThrow(/Insufficient host disk space/)
     })
   })
+
+  describe("readAdmissionHeadroom (the admission decision where unknown stays unknown)", () => {
+    const hard = MIN_SANDBOX_DISK_LIMIT_BYTES
+    const reserve = 2 * MIN_SANDBOX_DISK_LIMIT_BYTES
+
+    it("answers exactly what hasAdmissionHeadroom answers whenever it can read, on both sides of the boundary and with reservations", async () => {
+      const seed = manager()
+      await seed.createAllocation({ expectedOutsideBytes: 10 })
+      const required = hard + reserve + 7 + 10
+      for (const available of [
+        0,
+        required - 1,
+        required,
+        required + 1,
+        required * 10,
+      ]) {
+        const disks = manager(available)
+        expect(await disks.readAdmissionHeadroom(7)).toBe(
+          await disks.hasAdmissionHeadroom(7),
+        )
+      }
+      expect(await manager(required).readAdmissionHeadroom(7)).toBe(true)
+      expect(await manager(required - 1).readAdmissionHeadroom(7)).toBe(false)
+    })
+
+    it("a failure to read is an error, where hasAdmissionHeadroom would say false", async () => {
+      const unreadable = manager(0, {
+        statFilesystem: async () => {
+          throw new Error("statfs failed")
+        },
+      })
+      expect(await unreadable.hasAdmissionHeadroom(0)).toBe(false)
+      await expect(unreadable.readAdmissionHeadroom(0)).rejects.toThrow(
+        "statfs failed",
+      )
+      await rm(bundlesRootDir, { recursive: true, force: true })
+      await expect(manager().readAdmissionHeadroom(0)).rejects.toThrow()
+      await expect(manager().readAdmissionHeadroom(-1)).rejects.toThrow()
+    })
+
+    it("a corrupt marker is an error too, not a refusal", async () => {
+      const disks = manager()
+      const allocation = await disks.createAllocation({
+        expectedOutsideBytes: 10,
+      })
+      await writeFile(
+        path.join(allocation.bundleDir, ".peephole-sandbox.json"),
+        "{",
+      )
+      await expect(manager().readAdmissionHeadroom(0)).rejects.toThrow()
+      expect(await manager().hasAdmissionHeadroom(0)).toBe(false)
+    })
+
+    it("retries once for a read that raced a create or destroy", async () => {
+      let calls = 0
+      const flaky = manager(0, {
+        statFilesystem: async () => {
+          calls += 1
+          if (calls === 1) throw new Error("raced")
+          return { bavail: Number.MAX_SAFE_INTEGER, bsize: 1, ffree: 1 }
+        },
+      })
+      expect(await flaky.readAdmissionHeadroom(0)).toBe(true)
+      expect(calls).toBe(2)
+    })
+  })
 })
 
 async function readdirNames(candidate: string): Promise<string[]> {
