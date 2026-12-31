@@ -473,4 +473,3 @@ Still open (none blocks M1):
   configuration is not tracked in this repository, so "the proxy does not expose it" is not asserted.
 - Risk: the cap of 600 series is tight (567 used). That is intended: growth must be a visible decision.
 - Not measured: registry memory, render time, event-loop effect (all M2).
-
