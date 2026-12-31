@@ -252,6 +252,24 @@ describe("end-to-end latency observation (M6)", () => {
     expect(h.records).toEqual([])
   })
 
+  it("metrics off: no clock is read and no store update carries an observer", async () => {
+    let reads = 0
+    const h = harness({ monotonic: () => ++reads })
+    h.control.setLatencyObserver(undefined)
+    const calls: unknown[] = []
+    const original = h.store.update.bind(h.store)
+    vi.spyOn(h.store, "update").mockImplementation((id, fn, third) => {
+      calls.push(third)
+      return original(id, fn, third)
+    })
+    const id = await toPublishing(h)
+    await h.control.complete(id, "artifact-0001")
+    await h.control.create(request, "request-0000000002", requester) // a cache hit
+    expect(reads).toBe(0)
+    expect(calls.length).toBeGreaterThan(0)
+    expect(calls.every((c) => c === undefined)).toBe(true)
+  })
+
   it("an observer that throws changes no outcome; without an observer nothing is attached", async () => {
     const throwing = harness()
     throwing.control.setLatencyObserver({

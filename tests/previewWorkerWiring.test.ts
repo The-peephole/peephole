@@ -341,6 +341,7 @@ describe("PreviewJobWorker structured logging", () => {
       "phase",
       "outcome",
       "durationMs",
+      "durationKnown",
       "errorCode",
     ])
     for (const event of sink.events) {

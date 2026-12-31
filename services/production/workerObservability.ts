@@ -45,7 +45,12 @@ const ENUMS: Readonly<Record<string, ReadonlySet<string>>> = {
   ]),
 }
 const NUMBERS = ["queueWaitMs", "durationMs"] as const
-const BOOLEANS = ["queueWaitKnown", "recovered", "abandon"] as const
+const BOOLEANS = [
+  "queueWaitKnown",
+  "durationKnown",
+  "recovered",
+  "abandon",
+] as const
 
 /**
  * Defence in depth: the worker logger already builds events from enumerations,

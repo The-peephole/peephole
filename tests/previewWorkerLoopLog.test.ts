@@ -44,6 +44,7 @@ const ALLOWED = new Set([
   "renewOutcome",
   "leaseOutcome",
   "durationMs",
+  "durationKnown",
 ])
 
 class FakeQueue implements PreviewQueueConsumer {

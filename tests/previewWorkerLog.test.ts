@@ -18,6 +18,7 @@ const ALLOWED = new Set([
   "phase",
   "outcome",
   "durationMs",
+  "durationKnown",
   "errorCode",
 ])
 

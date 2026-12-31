@@ -377,6 +377,68 @@ describe("worker metrics: event mapping", () => {
     expect(s.histograms.job_duration_ms.failed.sumMs).toBe(7000)
   })
 
+  it("a job whose clock misbehaved is counted but its duration is unknown, never an observed 0 (durationKnown=false)", () => {
+    const m = createWorkerMetrics()
+    // a clock that goes backwards, one that throws, one that is not finite
+    const clocks: Array<() => number> = [
+      (() => {
+        const t = [100, 50]
+        return () => t.shift() ?? 50
+      })(),
+      (() => {
+        let n = 0
+        return () => {
+          n += 1
+          if (n > 1) throw new Error("clock")
+          return 10
+        }
+      })(),
+      (() => {
+        let n = 0
+        return () => (++n > 1 ? Number.NaN : 10)
+      })(),
+    ]
+    for (const clock of clocks) {
+      const logger = createWorkerJobLogger("job-z", {
+        sink: m.sink,
+        now: clock,
+      })
+      const started = logger.now()
+      const event = logger.jobCompleted(started)
+      expect(event.durationKnown).toBe(false)
+      expect(event.durationMs).toBe(0) // the log contract is unchanged
+    }
+    const failed = createWorkerJobLogger("job-z", {
+      sink: m.sink,
+      now: () => {
+        throw new Error("c")
+      },
+    })
+    expect(failed.jobFailed("BUILD_FAILED", 0).durationKnown).toBe(false)
+    const s = m.snapshot() as Any
+    expect(s.counters.jobs_total).toEqual({ ok: 3, failed: 1 })
+    expect(s.histograms.job_duration_ms.ok.count).toBe(0)
+    expect(s.histograms.job_duration_ms.failed.count).toBe(0)
+  })
+
+  it("a healthy clock gives durationKnown=true and a real measurement, even for a true 0 ms job", () => {
+    const m = createWorkerMetrics()
+    const logger = createWorkerJobLogger("job-q", {
+      sink: m.sink,
+      now: () => 5,
+    })
+    expect(logger.jobCompleted(5).durationKnown).toBe(true)
+    const s = m.snapshot() as Any
+    expect(s.histograms.job_duration_ms.ok.count).toBe(1)
+    expect(s.histograms.job_duration_ms.ok.bucketCounts[0]).toBe(1)
+  })
+
+  it("events from a sink that does not send durationKnown are still observed (older emitters)", () => {
+    const m = createWorkerMetrics()
+    m.record(ev("job_completed", { durationMs: 30 }))
+    expect((m.snapshot() as Any).histograms.job_duration_ms.ok.count).toBe(1)
+  })
+
   it("a cache-reuse completion is a job duration of its own kind only through cache_recheck, never a second job", () => {
     const m = createWorkerMetrics()
     m.record(ev("cache_recheck", { result: "reused" }))
@@ -794,7 +856,13 @@ describe("worker metrics: use as a log sink", () => {
     const e = logger.jobCompleted(0) as WorkerLogEvent
     expect(e.event).toBe("job_completed")
     expect(Object.keys(e).sort()).toEqual(
-      ["correlationId", "durationMs", "event", "schema"].sort(),
+      [
+        "correlationId",
+        "durationKnown",
+        "durationMs",
+        "event",
+        "schema",
+      ].sort(),
     )
   })
 })

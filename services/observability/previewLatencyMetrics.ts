@@ -6,7 +6,12 @@ import type {
 } from "../preview-api/ports"
 
 /**
- * M6 end-to-end latency (docs/METRICS_DESIGN.md 6.2): one histogram, three
+ * M6 job latency (docs/METRICS_DESIGN.md 6.2, 6.6). NOT one comparable "end to end": ready_hit
+ * is the time the API spent admitting a cache hit (monotonic, this process); ready_miss and
+ * failed run from the creation of the job's queue row to its terminal update (database
+ * clock). The user-visible latency is measured by an external load generator.
+ *
+ * (originally: end-to-end latency, docs/METRICS_DESIGN.md 6.2): one histogram, three
  * fixed results, the worker aggregator's 15 bounds. Labels are literals; nothing
  * from a job (id, repository, cache key, error code) can reach the registry.
  */
@@ -24,7 +29,7 @@ export function previewLatencyMetricDefinitions(): readonly MetricDefinition[] {
     {
       name: PREVIEW_END_TO_END,
       type: "histogram",
-      help: "Seconds from admission to the terminal state of a preview job, by result; database clock for queued jobs.",
+      help: "Preview job seconds by result: ready_hit is the API admission time, ready_miss and failed run from queue creation (database clock).",
       labels: [{ name: "result", values: PREVIEW_LATENCY_RESULTS }],
       buckets: WORKER_DURATION_BUCKETS_SECONDS,
     },

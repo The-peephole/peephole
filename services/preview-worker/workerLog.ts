@@ -36,6 +36,13 @@ export interface WorkerLogEvent {
   phase?: WorkerLogPhase
   outcome?: WorkerLogOutcome
   durationMs?: number
+  /**
+   * Only on job_completed / job_failed: false when the clock misbehaved (a read
+   * threw or was not finite, or time went backwards), in which case durationMs is
+   * the old clamped value and must not be measured. Additive; durationMs itself
+   * is unchanged.
+   */
+  durationKnown?: boolean
   errorCode?: PreviewJobErrorCode | "UNKNOWN"
   attempt?: number
   recovered?: boolean
@@ -89,22 +96,32 @@ export function createWorkerJobLogger(
   const clock = options.now ?? (() => performance.now())
 
   let lastFinite = 0
+  let clockFault = false
   const now = (): number => {
     try {
       const value: unknown = clock()
       if (typeof value === "number" && Number.isFinite(value)) {
         lastFinite = value
+      } else {
+        clockFault = true
       }
     } catch {
+      clockFault = true
       // a failing clock must never affect the caller
     }
     return lastFinite
   }
 
-  const duration = (startedAt: number): number => {
-    const value = Math.round(now() - startedAt)
-    return Number.isFinite(value) ? Math.max(0, value) : 0
+  /** One clock read: the clamped duration (unchanged contract) and whether it was really measured. */
+  const measure = (startedAt: number): { ms: number; known: boolean } => {
+    const raw = now() - startedAt
+    const value = Math.round(raw)
+    return {
+      ms: Number.isFinite(value) ? Math.max(0, value) : 0,
+      known: !clockFault && Number.isFinite(raw) && raw >= 0,
+    }
   }
+  const duration = (startedAt: number): number => measure(startedAt).ms
 
   const setAttempt = (event: WorkerLogEvent, attempt: number): void => {
     if (
@@ -179,13 +196,17 @@ export function createWorkerJobLogger(
     },
     jobCompleted(startedAt: number): WorkerLogEvent {
       const event = base("job_completed")
-      event.durationMs = duration(startedAt)
+      const measured = measure(startedAt)
+      event.durationMs = measured.ms
+      event.durationKnown = measured.known
       return emit(event)
     },
     jobFailed(code: PreviewJobErrorCode, startedAt: number): WorkerLogEvent {
       const event = base("job_failed")
       event.errorCode = safeCode(code)
-      event.durationMs = duration(startedAt)
+      const measured = measure(startedAt)
+      event.durationMs = measured.ms
+      event.durationKnown = measured.known
       return emit(event)
     },
     cleanupFinished(

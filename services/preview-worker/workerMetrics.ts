@@ -241,9 +241,10 @@ export function createWorkerMetrics(): WorkerMetrics {
         return () => observe(phases[phase], duration)
       }
       case "job_completed": {
-        const duration = validDuration(source.durationMs)
-          ? source.durationMs
-          : undefined
+        const duration =
+          validDuration(source.durationMs) && source.durationKnown !== false
+            ? source.durationMs
+            : undefined
         return () => {
           jobs.ok += 1
           // an invalid duration is unknown: the job is counted, the histogram gets nothing
@@ -260,9 +261,10 @@ export function createWorkerMetrics(): WorkerMetrics {
       case "job_failed": {
         const code: ErrorLabel =
           pick(source.errorCode, ERROR_CODES) ?? "UNKNOWN"
-        const duration = validDuration(source.durationMs)
-          ? source.durationMs
-          : undefined
+        const duration =
+          validDuration(source.durationMs) && source.durationKnown !== false
+            ? source.durationMs
+            : undefined
         return () => {
           jobs.failed += 1
           jobErrors[code] += 1
