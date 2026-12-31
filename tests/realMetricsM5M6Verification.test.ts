@@ -34,14 +34,15 @@ import { rawGet } from "./support/metricsObservation"
 import {
   EvidenceLog,
   bucketQuantileUpperEdge,
+  classifyReclaim,
   cpuTicks,
   countLog,
-  histogramOf,
+  histogramOf as histogramOfRaw,
   parseWorkerLog,
   readHostTruth,
   rssBytes,
   seedQueuedJob,
-  seriesValue,
+  seriesValue as seriesValueRaw,
   waitTerminal,
   type HostTruth,
 } from "./support/p5RealHarness"
@@ -60,6 +61,24 @@ let seedCounter = 0
 const newId = () => crypto.randomUUID()
 const key = (label: string) =>
   `p5-${label}-${String(Date.now())}-${String(++seedCounter).padStart(4, "0")}-aaaa`
+
+/**
+ * A series that is absent from a scraped exposition is UNKNOWN. The arithmetic below still reads it as 0 so the
+ * run can go on, but every such read is recorded and the run ends with an INCONCLUSIVE line naming them, so an
+ * absent series can never pass silently as a real zero.
+ */
+const absentSeries = new Set<string>()
+const seriesValue: typeof seriesValueRaw = (text, name, labels = {}) => {
+  const value = seriesValueRaw(text, name, labels)
+  if (value === undefined) absentSeries.add(`${name}${JSON.stringify(labels)}`)
+  return value
+}
+const histogramOf: typeof histogramOfRaw = (text, name, labels = {}) => {
+  const value = histogramOfRaw(text, name, labels)
+  if (value === undefined)
+    absentSeries.add(`${name}_histogram${JSON.stringify(labels)}`)
+  return value
+}
 
 describe.skipIf(!ENABLED)(
   "P5 M5/M6 real-host verification (Linux opt-in)",
@@ -118,11 +137,7 @@ describe.skipIf(!ENABLED)(
           )
           const net = await r.network()
           const clean =
-            t !== null &&
-            t.bundles === 0 &&
-            t.retired === 0 &&
-            t.allocating === 0 &&
-            t.leases === 0 &&
+            classifyReclaim(t).clean &&
             mounts.length === 0 &&
             net.namespaces === 0 &&
             net.links === 0 &&
@@ -389,7 +404,15 @@ describe.skipIf(!ENABLED)(
           }
         }
         const quiesce = () => sleep(2 * COLLECTOR_INTERVAL_MS + 5_000)
-        const snapshotText = async () => (await scrape(port)).text ?? ""
+        const snapshotText = async () => {
+          const text = (await scrape(port)).text
+          // a failed scrape is unknown: it must not become an empty exposition whose series all read as 0
+          if (text === null) {
+            ev.add("SCRAPE", "SCRAPE_FAILED_STOPPING", "INCONCLUSIVE")
+            throw new Error("SCRAPE_FAILED")
+          }
+          return text
+        }
         const compareTimeline = (phase: string) => {
           // a metric sample may lag the truth by one collector interval: it must lie between
           // the extremes the truth took in the window before it
@@ -883,6 +906,15 @@ describe.skipIf(!ENABLED)(
           }
         }
 
+        ev.add(
+          "SUMMARY",
+          "ABSENT_SERIES_READ_AS_ZERO",
+          absentSeries.size === 0 ? "PASS" : "INCONCLUSIVE",
+          {
+            count: absentSeries.size,
+            first: [...absentSeries].slice(0, 3).join(" "),
+          },
+        )
         ev.add("SUMMARY", "COUNTS", ev.count("FAIL") === 0 ? "PASS" : "FAIL", {
           pass: ev.count("PASS"),
           fail: ev.count("FAIL"),

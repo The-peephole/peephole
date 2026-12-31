@@ -74,6 +74,9 @@ export interface RealRun {
     server: OwnedServer,
   ): Promise<{ code: number | null; signal: NodeJS.Signals | null } | null>
   network(): Promise<{ namespaces: number; links: number; rules: number }>
+  /** Keep the run directories (bundles, markers, images) when the run ends: evidence of an unexplained residue. */
+  preserveRunDirectories(reason: string): void
+  readonly preserveReason: () => string | null
   close(): Promise<{ preserved: number; manualInspection: boolean }>
 }
 
@@ -144,10 +147,11 @@ export async function prepareRealRun(
   const runscDirectory = findRunscDirectory(environment.PATH)
   if (runscDirectory === null) throw new Error("P5_RUNSC_NOT_ON_PATH")
   const childPath = childPathWith(runscDirectory)
-  const secrets = syntheticServerSecrets()
   const servers: OwnedServer[] = []
   const unverified: UnverifiedChild[] = []
   let closed = false
+  let preserveReason: string | null = null
+  const secrets = syntheticServerSecrets()
 
   return {
     databaseUrl,
@@ -173,6 +177,15 @@ export async function prepareRealRun(
         repository: process.cwd(),
         entry: SERVER_ENTRY,
         maxStdoutLines: input.maxStdoutLines,
+        captureStderr: {
+          maxLines: 400,
+          secrets: [
+            databaseUrl,
+            secrets.sessionSigningSecret,
+            secrets.oauthClientSecret,
+            secrets.oauthStateSecret,
+          ],
+        },
         environment: buildServerEnvironment({
           databaseUrl,
           roots,
@@ -214,6 +227,10 @@ export async function prepareRealRun(
     },
     stop: (server) => stopOwnedServer(server),
     network: () => networkState(linuxResourceAuditOperations),
+    preserveRunDirectories(reason) {
+      preserveReason ??= reason
+    },
+    preserveReason: () => preserveReason,
     async close() {
       if (closed) return { preserved: 0, manualInspection: false }
       closed = true
@@ -224,6 +241,9 @@ export async function prepareRealRun(
       })
       await database.close()
       if (manualInspection) return { preserved: 3, manualInspection: true }
+      // an unexplained residue: the directories are the evidence, nothing is released or removed
+      if (preserveReason !== null)
+        return { preserved: 3, manualInspection: false }
       const preserved = await releaseOwnedRunDirectories([
         runs.workspace,
         runs.runsc,

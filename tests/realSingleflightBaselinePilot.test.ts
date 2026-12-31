@@ -1,15 +1,17 @@
 /**
- * Pre-Singleflight baseline PILOT (Linux, root, opt-in ONLY): PEEPHOLE_P5_PILOT=1 plus the real-server
- * gates (PEEPHOLE_B2_REAL_SERVER_CRASH=1, PEEPHOLE_REAL_GVISOR_TESTS=1, PEEPHOLE_M12_REAL_GVISOR_TESTS=1).
+ * Pre-Singleflight baseline PILOT and its diagnostics (Linux, root, opt-in ONLY): PEEPHOLE_P5_PILOT=1 plus the
+ * real-server gates (PEEPHOLE_B2_REAL_SERVER_CRASH=1, PEEPHOLE_REAL_GVISOR_TESTS=1, PEEPHOLE_M12_REAL_GVISOR_TESTS=1).
  *
- * A SMALL pilot, one run per scenario, to learn the resource needs, run time and measurability of the real
- * experiment (docs/SINGLEFLIGHT_BASELINE_PLAN.md). Its numbers are NOT performance results. It runs the
- * unmodified production server (metrics ON) as a test-owned child, seeds job rows through the product's own
- * store (each with its OWN idempotency key and its own job id, so every request is a separate job and none
- * is an idempotent replay), and records, per scenario, what the product logged, what /metrics says, what the
- * database says and what the host shows. Nothing is changed in the product; no disk is filled.
+ * PEEPHOLE_P5_PILOT_MODE selects what runs (default "pilot"):
+ *   pilot    W=1 then W=2 scenarios, one run each (a SMALL pilot, its numbers are not performance results);
+ *   diag-r2  ONE W=1 server and ONE scenario, same-key R=2 cold, to look at what is left behind;
+ *   w2-start ONE W=2 server started and left idle, no Preview load, to look at the startup alone.
+ *
+ * The product is unmodified; jobs are seeded through the product's own store (PostgresPreviewJobStore.createOrGet),
+ * NOT through the HTTP API: there is no HTTP admission, no HTTP idempotent replay and no API cache hit here.
+ * Unexplained residue stops the run before the next load: diagnostics are written first, the run directories are
+ * preserved (nothing is released or removed), and only then the server is stopped through its owned-process path.
  */
-import { execFileSync } from "node:child_process"
 import { statfs } from "node:fs/promises"
 import { afterAll, describe, expect, it } from "vitest"
 
@@ -19,16 +21,23 @@ import {
 } from "../scripts/production-smoke/fixture"
 import { rawGet } from "./support/metricsObservation"
 import {
+  observeNaturalCleanup,
+  writeDiagnostics,
+} from "./support/p5Diagnostics"
+import {
   EvidenceLog,
+  classifyReclaim,
+  collectorFresh,
   cpuTicks,
   exactQuantile,
-  histogramOf,
+  histogramCountDelta,
   load1,
   memAvailableMb,
   parseWorkerLog,
   readHostTruth,
   rssBytes,
   seedQueuedJob,
+  seriesDelta,
   seriesValue,
   systemCpuBusySeconds,
   waitTerminal,
@@ -38,11 +47,13 @@ import { realServerCrashEnabled } from "./support/serverCrashHarness"
 
 const ENABLED =
   realServerCrashEnabled(process.env) && process.env.PEEPHOLE_P5_PILOT === "1"
+const MODE = process.env.PEEPHOLE_P5_PILOT_MODE ?? "pilot"
 const RUN_TAG = String(Date.now())
-const NEWLINE = String.fromCharCode(10)
 const POLL_MS = 100
 const COLLECTOR_INTERVAL_MS = 15_000
+const MAINTENANCE_MS = 30_000
 const SCENARIO_TIMEOUT_MS = 600_000
+const NATURAL_OBSERVATION_SECONDS = 75
 
 interface Scenario {
   readonly name: string
@@ -52,8 +63,12 @@ interface Scenario {
   readonly keyGroup: string
   readonly cache: "cold" | "warm"
 }
+interface Stage {
+  readonly workers: number
+  readonly scenarios: readonly Scenario[]
+}
 
-const PLAN: readonly { workers: number; scenarios: readonly Scenario[] }[] = [
+const FULL_PLAN: readonly Stage[] = [
   {
     workers: 1,
     scenarios: [
@@ -121,160 +136,206 @@ const PLAN: readonly { workers: number; scenarios: readonly Scenario[] }[] = [
     ],
   },
 ]
+const PLAN: readonly Stage[] =
+  MODE === "diag-r2"
+    ? [
+        {
+          workers: 1,
+          scenarios: [
+            {
+              name: "same-R2-cold",
+              requests: 2,
+              keys: 1,
+              keyGroup: "w1-b",
+              cache: "cold",
+            },
+          ],
+        },
+      ]
+    : MODE === "w2-start"
+      ? [{ workers: 2, scenarios: [] }]
+      : FULL_PLAN
 
-/** Read-only diagnostics printed when a scenario ends with something left behind or a server does not start. */
-function diagnostics(
-  tag: string,
-  lines: readonly string[],
-  bundlesDir: string,
-  extra: Record<string, string | number | null> = {},
-): void {
-  const out = (text: string) =>
-    process.stdout.write(`[p5-pilot-diag] ${tag} ${text}${NEWLINE}`)
-  out(JSON.stringify(extra))
-  for (const line of lines.slice(-400)) out(`stdout ${line.slice(0, 400)}`)
-  const run = (label: string, command: string, args: string[]) => {
-    try {
-      const text = execFileSync(command, args, { timeout: 15_000 }).toString()
-      for (const line of text.split(NEWLINE).slice(0, 80))
-        out(`${label} ${line}`)
-    } catch (error) {
-      out(`${label} FAILED ${(error as Error).message.slice(0, 120)}`)
-    }
-  }
-  run("tree", "find", [
-    bundlesDir,
-    "-maxdepth",
-    "3",
-    "-printf",
-    "%y %m %TT %p\n",
-  ])
-  run("mounts", "findmnt", ["-rn", "-o", "TARGET,FSTYPE,SOURCE"])
-  run("loops", "losetup", ["-a"])
-  for (const marker of ["find"].flatMap(() => {
-    try {
-      return execFileSync("find", [
-        bundlesDir,
-        "-maxdepth",
-        "2",
-        "-name",
-        ".peephole-sandbox.json",
-      ])
-        .toString()
-        .split(NEWLINE)
-        .filter(Boolean)
-    } catch {
-      return []
-    }
-  }))
-    run("marker", "cat", [marker])
-}
+class StopRun extends Error {}
 
 describe.skipIf(!ENABLED)(
-  "P5 Singleflight baseline pilot (Linux opt-in)",
+  "P5 Singleflight baseline pilot and diagnostics (Linux opt-in)",
   () => {
     let run: RealRun | undefined
     afterAll(async () => {
       if (!run) return
       const closed = await run.close()
       process.stdout.write(
-        `[p5-pilot-teardown] preserved=${String(closed.preserved)} manualInspection=${String(closed.manualInspection)}\n`,
+        `[p5-pilot-teardown] preserved=${String(closed.preserved)} manualInspection=${String(closed.manualInspection)} preserveReason=${run.preserveReason() ?? "none"}\n`,
       )
     })
 
     it(
-      "pilot scenarios (one run each)",
+      `mode ${MODE}`,
       async () => {
         const ev = new EvidenceLog((t) => process.stdout.write(t))
         run = await prepareRealRun(process.env)
         const r = run
         process.stdout.write(
-          `[p5-pilot-context] ${JSON.stringify({ productSha: r.sourceSha, fixtureRepository: `${PRODUCTION_SMOKE_REPOSITORY.owner}/${PRODUCTION_SMOKE_REPOSITORY.name}`, fixtureSha: PRODUCTION_SMOKE_REPOSITORY.commitSha, pollMs: POLL_MS, collectorIntervalMs: COLLECTOR_INTERVAL_MS, node: process.version })}\n`,
+          `[p5-pilot-context] ${JSON.stringify({ mode: MODE, productSha: r.sourceSha, fixtureRepository: `${PRODUCTION_SMOKE_REPOSITORY.owner}/${PRODUCTION_SMOKE_REPOSITORY.name}`, fixtureSha: PRODUCTION_SMOKE_REPOSITORY.commitSha, entryPath: "PostgresPreviewJobStore.createOrGet (no HTTP API)", pollMs: POLL_MS, latencyMeaning: "DB submit to terminal state observed by polling the job row", collectorIntervalMs: COLLECTOR_INTERVAL_MS, node: process.version })}\n`,
         )
-        const scrape = async (port: number) => {
+        const scrape = async (port: number): Promise<string | null> => {
           const response = await rawGet(port, {}, 5_000)
           return response?.status === 200 ? response.body : null
         }
+        const verdictOf = (value: number | undefined, expected: number) =>
+          value === undefined
+            ? "INCONCLUSIVE"
+            : value === expected
+              ? "PASS"
+              : "FAIL"
 
         for (const stage of PLAN) {
+          const stageTag = `W${String(stage.workers)}`
           const started = await r.start({
             metrics: true,
             maxStdoutLines: 100_000,
             overrides: {
               PEEPHOLE_WORKER_CONCURRENCY: String(stage.workers),
-              PEEPHOLE_MAINTENANCE_INTERVAL_MS: "30000",
+              PEEPHOLE_MAINTENANCE_INTERVAL_MS: String(MAINTENANCE_MS),
             },
           })
+          const listening =
+            started === null
+              ? "NOT_SPAWNED"
+              : await r.awaitListening(started.server)
           if (
-            !started ||
+            started === null ||
             started.metricsPort === null ||
-            (await r.awaitListening(started.server)) !== "LISTENING"
+            listening !== "LISTENING"
           ) {
-            ev.add(
-              `W${String(stage.workers)}`,
-              "SERVER_STARTED",
-              "INCONCLUSIVE",
-            )
-            diagnostics(
-              `W${String(stage.workers)}-start`,
-              started?.server.stdoutLines ?? [],
-              r.roots.bundlesDir,
-              {
-                exitCode: started?.server.child.exitCode ?? null,
-                signal: started?.server.child.signalCode ?? null,
-              },
-            )
-            throw new Error("PILOT_SERVER_NOT_STARTED")
+            ev.add(stageTag, "SERVER_STARTED", "INCONCLUSIVE", { listening })
+            await writeDiagnostics({
+              tag: `${stageTag}-start`,
+              reasons: ["SERVER_DID_NOT_REACH_LISTENING", listening],
+              bundlesDir: r.roots.bundlesDir,
+              leaseDir: r.roots.networkLeaseDir,
+              runscRoot: r.roots.runscRoot,
+              stdoutLines: started?.server.stdoutLines ?? [],
+              stderrLines: started?.server.stderrLines ?? [],
+              exit: started
+                ? {
+                    code: started.server.child.exitCode,
+                    signal: started.server.child.signalCode,
+                  }
+                : null,
+              metricsText: null,
+              metricsAtIso: new Date().toISOString(),
+            })
+            r.preserveRunDirectories(`${stageTag}-start-failed`)
+            throw new StopRun("PILOT_SERVER_NOT_STARTED")
           }
           const { server } = started
           const port = started.metricsPort
           const pid = server.child.pid as number
           await sleep(COLLECTOR_INTERVAL_MS + 10_000)
 
+          if (stage.scenarios.length === 0) {
+            // startup-only observation: no Preview load at all
+            const text = await scrape(port)
+            const concurrencyLine = server.stdoutLines.find((l) =>
+              l.includes("static concurrency="),
+            )
+            const loopsIdle = text
+              ? seriesValue(text, "peephole_worker_loops", {
+                  family: "static",
+                  state: "idle",
+                })
+              : undefined
+            ev.add(
+              stageTag,
+              "STARTUP_LINE_CONCURRENCY",
+              concurrencyLine?.includes(
+                `static concurrency=${String(stage.workers)}`,
+              )
+                ? "PASS"
+                : "FAIL",
+              {
+                line: concurrencyLine ?? null,
+              },
+            )
+            ev.add(
+              stageTag,
+              "STATIC_LOOPS_IDLE",
+              verdictOf(loopsIdle, stage.workers),
+              { metric: loopsIdle ?? null, expected: stage.workers },
+            )
+            ev.add(
+              stageTag,
+              "METRICS_LISTENER_ANSWERS",
+              text === null ? "FAIL" : "PASS",
+            )
+            ev.add(stageTag, "STDERR_LINES", "PASS", {
+              count: server.stderrLines?.length ?? null,
+            })
+            const truth = await readHostTruth(
+              r.roots.bundlesDir,
+              r.roots.networkLeaseDir,
+            )
+            const reclaim = classifyReclaim(truth)
+            ev.add(
+              stageTag,
+              "IDLE_NO_RESIDUE",
+              reclaim.clean ? "PASS" : "FAIL",
+              { reasons: reclaim.reasons.join(",") },
+            )
+          }
+
           for (const scenario of stage.scenarios) {
-            const label = `W${String(stage.workers)}-${scenario.name}`
+            const label = `${stageTag}-${scenario.name}`
             const logBefore = server.stdoutLines.length
-            const before = (await scrape(port)) ?? ""
+            const stderrBefore = server.stderrLines?.length ?? 0
+            const before = await scrape(port)
             const cpu0 = await cpuTicks(pid)
             const sys0 = await systemCpuBusySeconds()
-            const free0 =
-              Number((await statfs(r.roots.bundlesDir)).bavail) *
-              Number((await statfs(r.roots.bundlesDir)).bsize)
-            let maxDupJobs = 0
-            let maxDupKeys = 0
-            let maxLeasesMetric = 0
-            let maxAllocMetric = 0
+            const stats0 = await statfs(r.roots.bundlesDir)
+            const free0 = Number(stats0.bavail) * Number(stats0.bsize)
+            let maxDupJobs: number | null = null
+            let maxDupKeys: number | null = null
+            let maxLeasesMetric: number | null = null
+            let maxAllocMetric: number | null = null
             let maxLeasesTruth = 0
             let maxAllocTruth = 0
             let peakLoad = 0
             let minMem = Number.POSITIVE_INFINITY
             let peakRss = 0
+            let scrapeFailures = 0
             let sampling = true
+            const maxOf = (
+              current: number | null,
+              value: number | undefined,
+            ) => (value === undefined ? current : Math.max(current ?? 0, value))
             const sampler = (async () => {
               while (sampling) {
                 const text = await scrape(port)
-                if (text) {
-                  maxDupJobs = Math.max(
+                if (text === null) scrapeFailures += 1
+                else {
+                  maxDupJobs = maxOf(
                     maxDupJobs,
                     seriesValue(
                       text,
                       "peephole_shared_inflight_duplicate_jobs",
-                    ) ?? 0,
+                    ),
                   )
-                  maxDupKeys = Math.max(
+                  maxDupKeys = maxOf(
                     maxDupKeys,
                     seriesValue(
                       text,
                       "peephole_shared_inflight_duplicate_keys",
-                    ) ?? 0,
+                    ),
                   )
-                  maxLeasesMetric = Math.max(
+                  maxLeasesMetric = maxOf(
                     maxLeasesMetric,
-                    seriesValue(text, "peephole_host_network_leases") ?? 0,
+                    seriesValue(text, "peephole_host_network_leases"),
                   )
-                  maxAllocMetric = Math.max(
+                  maxAllocMetric = maxOf(
                     maxAllocMetric,
-                    seriesValue(text, "peephole_host_sandbox_allocations") ?? 0,
+                    seriesValue(text, "peephole_host_sandbox_allocations"),
                   )
                 }
                 const t = await readHostTruth(
@@ -293,7 +354,7 @@ describe.skipIf(!ENABLED)(
               }
             })()
 
-            // all requests are sent back to back, each with its own idempotency key and job id
+            // every request is sent back to back with its OWN idempotency key and job id (a store-level insert, no HTTP)
             const t0 = performance.now()
             const seeded: Array<{ jobId: string; sentAt: number }> = []
             for (let i = 0; i < scenario.requests; i += 1) {
@@ -311,8 +372,13 @@ describe.skipIf(!ENABLED)(
                 },
                 () => crypto.randomUUID(),
               )
-              if (!result.created) throw new Error("PILOT_REQUEST_WAS_A_REPLAY")
               seeded.push({ jobId: result.jobId, sentAt: sent })
+              if (!result.created) {
+                sampling = false
+                await sampler
+                ev.add(label, "STORE_CREATED_A_NEW_JOB", "FAIL", { index: i })
+                throw new StopRun("PILOT_STORE_RETURNED_AN_EXISTING_JOB")
+              }
             }
             const waited = await Promise.all(
               seeded.map(async (job) => ({
@@ -328,13 +394,12 @@ describe.skipIf(!ENABLED)(
             await sampler
             const cpu1 = await cpuTicks(pid)
             const sys1 = await systemCpuBusySeconds()
-            const free1 =
-              Number((await statfs(r.roots.bundlesDir)).bavail) *
-              Number((await statfs(r.roots.bundlesDir)).bsize)
+            const stats1 = await statfs(r.roots.bundlesDir)
+            const free1 = Number(stats1.bavail) * Number(stats1.bsize)
 
             // quiesce: two collector intervals, then compare with the host
             await sleep(2 * COLLECTOR_INTERVAL_MS + 5_000)
-            const after = (await scrape(port)) ?? ""
+            const after = await scrape(port)
             const truth = await readHostTruth(
               r.roots.bundlesDir,
               r.roots.networkLeaseDir,
@@ -344,12 +409,6 @@ describe.skipIf(!ENABLED)(
             const mine = log.filter(
               (l) => l.correlationId !== undefined && ids.has(l.correlationId),
             )
-            const delta = (name: string, labels: Record<string, string> = {}) =>
-              (seriesValue(after, name, labels) ?? 0) -
-              (seriesValue(before, name, labels) ?? 0)
-            const histDelta = (name: string, labels: Record<string, string>) =>
-              (histogramOf(after, name, labels)?.count ?? 0) -
-              (histogramOf(before, name, labels)?.count ?? 0)
             const ready = waited.filter((w) => w.row?.status === "ready").length
             const failed = waited.filter(
               (w) => w.row?.status === "failed",
@@ -367,53 +426,71 @@ describe.skipIf(!ENABLED)(
                 l.phase === "build" &&
                 l.outcome === "ok",
             ).length
-            const buildsMetric = histDelta(
+            const buildsMetric = histogramCountDelta(
+              before,
+              after,
               "peephole_worker_phase_duration_seconds",
               { phase: "build" },
             )
             const allocLog = mine.filter(
               (l) => l.event === "sandbox_allocated",
             ).length
+            const cleanupLog = mine.filter(
+              (l) => l.event === "cleanup_finished",
+            )
             const queueWaits = mine
               .filter((l) => l.event === "job_started")
               .map((l) => (l as { queueWaitMs?: number }).queueWaitMs)
               .filter((v): v is number => typeof v === "number")
               .map((v) => v / 1000)
+            const workerReuse = seriesDelta(
+              before,
+              after,
+              "peephole_worker_cache_recheck_total",
+              { result: "reused" },
+            )
+            const reclaim = classifyReclaim(truth)
             const row = {
               scenario: label,
+              mode: MODE,
               workers: stage.workers,
               cache: scenario.cache,
               requests: scenario.requests,
-              jobsCreated: seeded.length,
+              storeJobsCreated: seeded.length,
               distinctJobIds: ids.size,
+              httpReplay: "NOT_APPLICABLE",
+              apiAdmissionHit: "NOT_APPLICABLE",
               ready,
               failed,
               timedOut,
-              sandboxAllocationsMetric: delta(
-                "peephole_host_sandbox_admission_total",
-                { result: "admitted" },
-              ),
+              sandboxAllocationsMetric:
+                seriesDelta(
+                  before,
+                  after,
+                  "peephole_host_sandbox_admission_total",
+                  { result: "admitted" },
+                ) ?? null,
               sandboxAllocationsLog: allocLog,
               buildsEndedLog: buildsLog,
               buildsEndedOkLog: buildsLogOk,
-              buildsEndedMetric: buildsMetric,
+              buildsEndedMetric: buildsMetric ?? null,
               installsEndedLog: mine.filter(
                 (l) => l.event === "phase_finished" && l.phase === "install",
               ).length,
-              workerReuse: delta("peephole_worker_cache_recheck_total", {
-                result: "reused",
-              }),
-              admissionHit: 0,
+              workerReuse: workerReuse ?? null,
+              cleanupEventsLog: cleanupLog.length,
+              cleanupFailedLog: cleanupLog.filter((l) => l.outcome === "failed")
+                .length,
               dupJobsMaxObservedLowerBound: maxDupJobs,
               dupKeysMaxObservedLowerBound: maxDupKeys,
               queueWaitSecondsPerJob: queueWaits.map((v) =>
                 Number(v.toFixed(2)),
               ),
-              clientLatencySecondsPerJob: latencies.map((v) =>
+              submitToTerminalSecondsPerJob: latencies.map((v) =>
                 Number(v.toFixed(2)),
               ),
-              clientLatencyP50Exact: exactQuantile(latencies, 0.5) ?? null,
-              clientLatencyMaxExact: exactQuantile(latencies, 1) ?? null,
+              submitToTerminalP50Exact: exactQuantile(latencies, 0.5) ?? null,
+              submitToTerminalMaxExact: exactQuantile(latencies, 1) ?? null,
               pollMs: POLL_MS,
               wallSeconds: Number(wallSeconds.toFixed(1)),
               serverCpuSeconds:
@@ -430,49 +507,62 @@ describe.skipIf(!ENABLED)(
               peakLeasesTruth: maxLeasesTruth,
               peakAllocationsMetric: maxAllocMetric,
               peakAllocationsTruth: maxAllocTruth,
-              afterBundles: truth?.bundles ?? null,
-              afterRetired: truth?.retired ?? null,
-              afterLeases: truth?.leases ?? null,
+              scrapeFailuresDuringRun: scrapeFailures,
+              afterTruth: truth,
               afterMetricAllocations:
-                seriesValue(after, "peephole_host_sandbox_allocations") ?? null,
+                after === null
+                  ? null
+                  : (seriesValue(after, "peephole_host_sandbox_allocations") ??
+                    null),
               afterMetricLeases:
-                seriesValue(after, "peephole_host_network_leases") ?? null,
-              e2eReadyMissCount: histDelta(
-                "peephole_preview_end_to_end_seconds",
-                { result: "ready_miss" },
-              ),
-              e2eFailedCount: histDelta("peephole_preview_end_to_end_seconds", {
-                result: "failed",
-              }),
-              jobDurationOkCount: histDelta(
-                "peephole_worker_job_duration_seconds",
-                { outcome: "ok" },
-              ),
-              httpReplay: 0,
+                after === null
+                  ? null
+                  : (seriesValue(after, "peephole_host_network_leases") ??
+                    null),
+              collectorsFreshAfter: {
+                sandbox:
+                  collectorFresh(
+                    after,
+                    "host_sandbox",
+                    (2 * COLLECTOR_INTERVAL_MS) / 1000,
+                  ) ?? null,
+                network:
+                  collectorFresh(
+                    after,
+                    "host_network",
+                    (2 * COLLECTOR_INTERVAL_MS) / 1000,
+                  ) ?? null,
+              },
+              e2eReadyMissCount:
+                histogramCountDelta(
+                  before,
+                  after,
+                  "peephole_preview_end_to_end_seconds",
+                  { result: "ready_miss" },
+                ) ?? null,
+              e2eFailedCount:
+                histogramCountDelta(
+                  before,
+                  after,
+                  "peephole_preview_end_to_end_seconds",
+                  { result: "failed" },
+                ) ?? null,
+              jobDurationOkCount:
+                histogramCountDelta(
+                  before,
+                  after,
+                  "peephole_worker_job_duration_seconds",
+                  { outcome: "ok" },
+                ) ?? null,
             }
             process.stdout.write(`[p5-pilot-row] ${JSON.stringify(row)}\n`)
-            if (
-              truth === null ||
-              truth.bundles !== 0 ||
-              truth.retired !== 0 ||
-              truth.leases !== 0
+
+            ev.add(
+              label,
+              "SCRAPES_AVAILABLE",
+              before === null || after === null ? "INCONCLUSIVE" : "PASS",
+              { failuresDuringRun: scrapeFailures },
             )
-              diagnostics(
-                label,
-                server.stdoutLines.slice(logBefore),
-                r.roots.bundlesDir,
-                {
-                  cleanupOkDelta: delta("peephole_worker_cleanup_total", {
-                    outcome: "ok",
-                  }),
-                  cleanupFailedDelta: delta("peephole_worker_cleanup_total", {
-                    outcome: "failed",
-                  }),
-                  bundles: truth?.bundles ?? null,
-                  retired: truth?.retired ?? null,
-                },
-              )
-            // reconciliation checks (a disagreement is a finding, not a pilot number)
             ev.add(
               label,
               "ALL_TERMINAL_NONE_TIMED_OUT",
@@ -481,7 +571,7 @@ describe.skipIf(!ENABLED)(
             )
             ev.add(
               label,
-              "REQUESTS_EQUAL_DISTINCT_JOBS",
+              "STORE_JOBS_EQUAL_REQUESTS",
               ids.size === scenario.requests ? "PASS" : "FAIL",
               { distinct: ids.size },
             )
@@ -494,39 +584,121 @@ describe.skipIf(!ENABLED)(
             ev.add(
               label,
               "BUILDS_LOG_EQUALS_METRIC",
-              buildsLog === buildsMetric ? "PASS" : "FAIL",
-              { log: buildsLog, metric: buildsMetric },
+              buildsMetric === undefined
+                ? "INCONCLUSIVE"
+                : buildsMetric === buildsLog
+                  ? "PASS"
+                  : "FAIL",
+              { log: buildsLog, metric: buildsMetric ?? null },
             )
             ev.add(
               label,
               "READY_EQUALS_BUILT_PLUS_REUSED",
-              ready === buildsLogOk + row.workerReuse ? "PASS" : "INCONCLUSIVE",
-              { ready, builtOk: buildsLogOk, reused: row.workerReuse },
+              workerReuse === undefined
+                ? "INCONCLUSIVE"
+                : ready === buildsLogOk + workerReuse
+                  ? "PASS"
+                  : "FAIL",
+              { ready, builtOk: buildsLogOk, reused: workerReuse ?? null },
             )
             ev.add(
               label,
-              "RECLAIMED_AFTER",
-              truth !== null &&
-                truth.bundles === 0 &&
-                truth.retired === 0 &&
-                truth.leases === 0 &&
-                row.afterMetricAllocations === 0 &&
-                row.afterMetricLeases === 0
-                ? "PASS"
-                : "FAIL",
+              "EVERY_ALLOCATION_HAS_A_CLEANUP_EVENT",
+              cleanupLog.length === allocLog ? "PASS" : "FAIL",
               {
-                bundles: truth?.bundles ?? null,
-                leases: truth?.leases ?? null,
+                allocations: allocLog,
+                cleanupEvents: cleanupLog.length,
+                cleanupFailed: row.cleanupFailedLog,
               },
             )
+
+            const metricsAgree =
+              after !== null &&
+              row.afterMetricAllocations === 0 &&
+              row.afterMetricLeases === 0 &&
+              row.collectorsFreshAfter.sandbox === true &&
+              row.collectorsFreshAfter.network === true
+            ev.add(
+              label,
+              "RECLAIMED_AFTER",
+              reclaim.clean
+                ? "PASS"
+                : reclaim.unknown
+                  ? "INCONCLUSIVE"
+                  : "FAIL",
+              { reasons: reclaim.reasons.join(",") },
+            )
+            ev.add(
+              label,
+              "METRICS_AGREE_AFTER",
+              after === null || row.collectorsFreshAfter.sandbox === null
+                ? "INCONCLUSIVE"
+                : metricsAgree
+                  ? "PASS"
+                  : "FAIL",
+            )
+
+            if (!reclaim.clean) {
+              // 1. everything worth keeping, BEFORE anything is stopped or released
+              const at = new Date().toISOString()
+              await writeDiagnostics({
+                tag: `${label}-residue`,
+                reasons: reclaim.reasons,
+                bundlesDir: r.roots.bundlesDir,
+                leaseDir: r.roots.networkLeaseDir,
+                runscRoot: r.roots.runscRoot,
+                stdoutLines: server.stdoutLines.slice(logBefore),
+                stderrLines: (server.stderrLines ?? []).slice(stderrBefore),
+                exit: {
+                  code: server.child.exitCode,
+                  signal: server.child.signalCode,
+                },
+                metricsText: after,
+                metricsAtIso: at,
+              })
+              // 2. watch, without any load, whether the server's own cleanup or reaper removes it, and when
+              const natural = await observeNaturalCleanup(
+                r.roots.bundlesDir,
+                r.roots.networkLeaseDir,
+                NATURAL_OBSERVATION_SECONDS,
+                (t) => classifyReclaim(t).clean,
+                sleep,
+              )
+              const finalText = await scrape(port)
+              process.stdout.write(
+                `[p5-pilot-natural] ${JSON.stringify({ label, firstSeenClean: natural.firstSeenClean, secondsToClean: natural.secondsToClean, timeline: natural.timeline.filter((_, i) => i % 5 === 0) })}\n`,
+              )
+              await writeDiagnostics({
+                tag: `${label}-after-natural-observation`,
+                reasons: reclaim.reasons,
+                bundlesDir: r.roots.bundlesDir,
+                leaseDir: r.roots.networkLeaseDir,
+                runscRoot: r.roots.runscRoot,
+                stdoutLines: server.stdoutLines.slice(-60),
+                stderrLines: (server.stderrLines ?? []).slice(-60),
+                exit: {
+                  code: server.child.exitCode,
+                  signal: server.child.signalCode,
+                },
+                metricsText: finalText,
+                metricsAtIso: new Date().toISOString(),
+              })
+              ev.add(label, "UNEXPLAINED_RESIDUE_STOPPING", "FAIL", {
+                reasons: reclaim.reasons.join(","),
+                removedByTheServerItself: natural.firstSeenClean,
+                secondsToClean: natural.secondsToClean,
+              })
+              r.preserveRunDirectories(`${label}-residue`)
+              throw new StopRun("PILOT_UNEXPLAINED_RESIDUE")
+            }
           }
 
           const exit = await r.stop(server)
           ev.add(
-            `W${String(stage.workers)}`,
+            stageTag,
             "STOPPED_CLEAN",
             exit?.code === 0 ? "PASS" : "FAIL",
-            { code: exit?.code ?? null },
+            { code: exit?.code ?? null, signal: exit?.signal ?? null },
           )
           const net = await r.network()
           // runsc's own single null-netns mount per state root is known (FOLLOWUPS F-4) and reported apart
@@ -534,7 +706,7 @@ describe.skipIf(!ENABLED)(
             (m) => !r.mountsBaseline.has(m) && !m.endsWith("/null-netns"),
           )
           ev.add(
-            `W${String(stage.workers)}`,
+            stageTag,
             "NO_NETWORK_OR_MOUNT_RESIDUE",
             net.namespaces + net.links + net.rules + mounts.length === 0
               ? "PASS"
@@ -546,6 +718,19 @@ describe.skipIf(!ENABLED)(
               mounts: mounts.length,
             },
           )
+          const finalTruth = classifyReclaim(
+            await readHostTruth(r.roots.bundlesDir, r.roots.networkLeaseDir),
+          )
+          ev.add(
+            stageTag,
+            "DIRECTORIES_CLEAN_AFTER_STOP",
+            finalTruth.clean ? "PASS" : "FAIL",
+            { reasons: finalTruth.reasons.join(",") },
+          )
+          if (!finalTruth.clean) {
+            r.preserveRunDirectories(`${stageTag}-after-stop`)
+            throw new StopRun("PILOT_RESIDUE_AFTER_STOP")
+          }
         }
         ev.add("SUMMARY", "COUNTS", ev.count("FAIL") === 0 ? "PASS" : "FAIL", {
           pass: ev.count("PASS"),

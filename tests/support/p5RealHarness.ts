@@ -285,7 +285,10 @@ export interface HostTruth {
   readonly bundles: number
   readonly retired: number
   readonly allocating: number
-  readonly reservedBytes: number
+  /** Sum of the markers' reservations, or null when ANY bundle's marker could not be read (unknown, never 0). */
+  readonly reservedBytes: number | null
+  /** Bundles whose marker was missing, unreadable or malformed. */
+  readonly unreadableMarkers: number
   readonly leases: number
 }
 
@@ -300,6 +303,7 @@ export async function readHostTruth(
   try {
     const names = await readdir(bundlesDir)
     let reserved = 0
+    let unreadable = 0
     let bundles = 0
     for (const name of names) {
       if (!BUNDLE.test(name)) continue
@@ -313,8 +317,10 @@ export async function readHostTruth(
           Number.isFinite(marker.reservedOutsideBytes)
         )
           reserved += marker.reservedOutsideBytes
+        else unreadable += 1
       } catch {
-        // a bundle being retired: its marker may be gone; counted as a bundle, not as bytes
+        // missing or unreadable marker: the reservation of this bundle is UNKNOWN, not 0
+        unreadable += 1
       }
     }
     const leases = (await readdir(leaseDir, { withFileTypes: true })).filter(
@@ -326,7 +332,8 @@ export async function readHostTruth(
         .length,
       allocating: names.filter((n) => n.startsWith(".peephole-allocating-"))
         .length,
-      reservedBytes: reserved,
+      reservedBytes: unreadable > 0 ? null : reserved,
+      unreadableMarkers: unreadable,
       leases,
     }
   } catch {
@@ -399,4 +406,82 @@ export async function load1(): Promise<number | null> {
   } catch {
     return null
   }
+}
+
+/** What a reclamation check concludes from the host's directories: clean, or the exact reasons it is not. */
+export function classifyReclaim(truth: HostTruth | null): {
+  readonly clean: boolean
+  readonly unknown: boolean
+  readonly reasons: readonly string[]
+} {
+  if (truth === null)
+    return { clean: false, unknown: true, reasons: ["TRUTH_UNREADABLE"] }
+  const reasons: string[] = []
+  if (truth.bundles !== 0) reasons.push("BUNDLES_LEFT")
+  if (truth.retired !== 0) reasons.push("RETIRED_LEFT")
+  if (truth.allocating !== 0) reasons.push("ALLOCATING_LEFT")
+  if (truth.leases !== 0) reasons.push("LEASES_LEFT")
+  if (truth.reservedBytes === null) reasons.push("RESERVATION_UNKNOWN")
+  else if (truth.reservedBytes !== 0) reasons.push("RESERVED_BYTES_LEFT")
+  return {
+    clean: reasons.length === 0,
+    unknown: truth.reservedBytes === null && reasons.length === 1,
+    reasons,
+  }
+}
+
+/** after - before of one series; undefined when either exposition is missing or lacks the series (unknown, never 0). */
+export function seriesDelta(
+  before: string | null,
+  after: string | null,
+  name: string,
+  labels: Readonly<Record<string, string>> = {},
+): number | undefined {
+  if (before === null || after === null) return undefined
+  const a = seriesValue(before, name, labels)
+  const b = seriesValue(after, name, labels)
+  return a === undefined || b === undefined ? undefined : b - a
+}
+
+/** Histogram observation count delta, with the same unknown rule. */
+export function histogramCountDelta(
+  before: string | null,
+  after: string | null,
+  name: string,
+  labels: Readonly<Record<string, string>> = {},
+): number | undefined {
+  if (before === null || after === null) return undefined
+  const a = histogramOf(before, name, labels)
+  const b = histogramOf(after, name, labels)
+  return a === undefined || b === undefined ? undefined : b.count - a.count
+}
+
+/** True/false when the collector's own series say it is fresh or not; undefined when they are absent. */
+export function collectorFresh(
+  text: string | null,
+  collector: string,
+  maxAgeSeconds: number,
+): boolean | undefined {
+  if (text === null) return undefined
+  const ok = seriesValue(text, "peephole_collector_last_run_ok", { collector })
+  const age = seriesValue(text, "peephole_collector_age_seconds", { collector })
+  if (ok === undefined || age === undefined) return undefined
+  return ok === 1 && age <= maxAgeSeconds
+}
+
+/** Lines of an exposition worth keeping as diagnostic evidence (host, cleanup, maintenance, collector, loops). */
+export function diagnosticMetricLines(text: string | null): string[] {
+  if (text === null) return []
+  const keep = [
+    "peephole_host_",
+    "peephole_worker_cleanup_total",
+    "peephole_worker_jobs_total",
+    "peephole_worker_loops",
+    "peephole_maintenance_",
+    "peephole_collector_",
+    "peephole_readiness_",
+  ]
+  return text
+    .split(String.fromCharCode(10))
+    .filter((l) => !l.startsWith("#") && keep.some((k) => l.startsWith(k)))
 }

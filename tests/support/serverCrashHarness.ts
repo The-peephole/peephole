@@ -146,6 +146,21 @@ export interface OwnedServer {
   exited: Promise<{ code: number | null; signal: NodeJS.Signals | null }>
   /** Bounded, in-memory only; never written to evidence or logs. */
   stdoutLines: string[]
+  /** Only when the spawn asked for it: stderr lines with every secret and credential URL redacted. */
+  stderrLines?: string[]
+}
+
+/** Replaces every given secret value, any user:password@ part of a URL and any long hex token. Never throws. */
+export function redactSecrets(
+  line: string,
+  secrets: readonly string[],
+): string {
+  let out = line
+  for (const secret of secrets)
+    if (secret.length >= 6) out = out.split(secret).join("[redacted]")
+  return out
+    .replace(/([a-z][a-z0-9+.-]*:[/][/])[^/ :@]+:[^/ @]+@/gi, "$1[redacted]@")
+    .replace(/[0-9a-f]{40,}/gi, "[redacted-hex]")
 }
 
 /** Re-proves ownership immediately before any signal: same handle PID, still
@@ -283,6 +298,8 @@ export async function spawnOwnedServer(input: {
   inspection?: ProcessInspection
   /** Retained stdout lines (default 200); the baseline pilot keeps the structured worker log. */
   maxStdoutLines?: number
+  /** Keep (redacted) stderr lines: the diagnostic runs need the reason a server did not start or a cleanup failed. */
+  captureStderr?: { maxLines: number; secrets: readonly string[] }
 }): Promise<SpawnResult> {
   const executable = await realpath(process.execPath)
   const child = spawn(executable, ["--import", "tsx", input.entry], {
@@ -306,8 +323,21 @@ export async function spawnOwnedServer(input: {
       if (stdoutLines.length < (input.maxStdoutLines ?? MAX_STDOUT_LINES))
         stdoutLines.push(line)
   })
-  // stderr is drained, never forwarded: startup errors can echo config.
-  child.stderr?.resume()
+  // stderr is drained; it is kept only when asked for, and then only redacted and bounded.
+  const stderrLines: string[] | undefined = input.captureStderr ? [] : undefined
+  if (input.captureStderr && stderrLines) {
+    const { maxLines, secrets } = input.captureStderr
+    let errPartial = ""
+    child.stderr?.on("data", (chunk: Buffer) => {
+      const lines = (errPartial + chunk.toString()).split(
+        String.fromCharCode(10),
+      )
+      errPartial = lines.pop() ?? ""
+      for (const line of lines)
+        if (stderrLines.length < maxLines)
+          stderrLines.push(redactSecrets(line, secrets).slice(0, 600))
+    })
+  } else child.stderr?.resume()
   const expected: ExpectedServer = {
     harnessPid: process.pid,
     executable,
@@ -328,7 +358,14 @@ export async function spawnOwnedServer(input: {
     )
     return {
       kind: "OWNED",
-      server: { child, expected, identity, exited, stdoutLines },
+      server: {
+        child,
+        expected,
+        identity,
+        exited,
+        stdoutLines,
+        ...(stderrLines ? { stderrLines } : {}),
+      },
     }
   } catch (error) {
     return {
