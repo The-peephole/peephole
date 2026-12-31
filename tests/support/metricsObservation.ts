@@ -10,6 +10,7 @@
  * tests/metricsObservation.test.ts; the I/O helpers are exercised against the
  * real metrics listener there and on the real host by the harness.
  */
+import { createHash } from "node:crypto"
 import { request as httpRequest } from "node:http"
 import net from "node:net"
 import os from "node:os"
@@ -23,6 +24,8 @@ export interface Observation {
   verdict: ObservationVerdict
   code: string
   detail?: Record<string, number | boolean>
+  /** SHA-256 hex digests of response bodies (never the bodies). */
+  digests?: Record<string, string>
 }
 const pass = (
   code: string,
@@ -63,6 +66,13 @@ export function formatObservation(input: {
       throw new Error("detail values are numbers or booleans")
     detail[key] = value
   }
+  const digests: Record<string, string> = {}
+  for (const [key, value] of Object.entries(observation.digests ?? {})) {
+    if (!/^[a-zA-Z0-9]{1,40}$/.test(key)) throw new Error("bad digest key")
+    if (!/^[0-9a-f]{64}$/.test(value))
+      throw new Error("digests are sha-256 hex")
+    digests[key] = value
+  }
   return JSON.stringify({
     schema: OBSERVATION_SCHEMA,
     mode,
@@ -71,6 +81,7 @@ export function formatObservation(input: {
     code: observation.code,
     sourceSha,
     ...(Object.keys(detail).length > 0 ? { detail } : {}),
+    ...(Object.keys(digests).length > 0 ? { digests } : {}),
   })
 }
 
@@ -199,7 +210,12 @@ export interface RawResponse {
 
 export function rawGet(
   port: number,
-  options: { path?: string; host?: string; method?: string } = {},
+  options: {
+    path?: string
+    host?: string
+    method?: string
+    authorization?: string
+  } = {},
   timeoutMs = 3_000,
 ): Promise<RawResponse | null> {
   return new Promise((resolve) => {
@@ -219,6 +235,9 @@ export function rawGet(
         headers: {
           connection: "close",
           ...(options.host !== undefined ? { host: options.host } : {}),
+          ...(options.authorization !== undefined
+            ? { authorization: options.authorization }
+            : {}),
         },
       },
       (response) => {
@@ -394,4 +413,34 @@ export function classifyApiPortNoExposition(
         identicalBody: true,
       })
     : fail("API_PORT_UNEXPECTED_STATUS", { status: metrics.status })
+}
+
+/**
+ * The API port's answer to /metrics against its answer to an unregistered path,
+ * for one authentication condition, with status, content-type class and body
+ * digests as evidence (the first real run kept no body). Judged by
+ * classifyApiPortNoExposition; the digests are recorded, equality is required.
+ */
+export function apiPortEvidence(
+  metrics: RawResponse | null,
+  unregistered: RawResponse | null,
+): Observation {
+  const verdict = classifyApiPortNoExposition(metrics, unregistered)
+  if (metrics === null || unregistered === null) return verdict
+  const sha = (text: string): string =>
+    createHash("sha256").update(text).digest("hex")
+  return {
+    ...verdict,
+    detail: {
+      ...(verdict.detail ?? {}),
+      status: metrics.status,
+      otherStatus: unregistered.status,
+      jsonContentType: /application\/json/i.test(metrics.contentType ?? ""),
+      bodyBytes: Buffer.byteLength(metrics.body),
+    },
+    digests: {
+      metricsBody: sha(metrics.body),
+      unregisteredBody: sha(unregistered.body),
+    },
+  }
 }
