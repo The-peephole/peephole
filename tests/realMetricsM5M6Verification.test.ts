@@ -51,7 +51,7 @@ import { computeDiskReserve } from "./support/serverReadinessHarness"
 const ENABLED =
   realServerCrashEnabled(process.env) &&
   process.env.PEEPHOLE_P5_M5M6_REAL === "1"
-const RUNNER_VERSION = "production-2"
+const RUNNER_VERSION = `production-2-t${String(Date.now())}`
 const COLLECTOR_INTERVAL_MS = 15_000
 const TICK_MS = 20_000
 const JOB_TIMEOUT_MS = 300_000
@@ -103,8 +103,18 @@ describe.skipIf(!ENABLED)(
         }
         const residue = async (phase: string) => {
           const t = await truth()
-          const mounts = (await r.currentMounts()).filter(
+          const allNew = (await r.currentMounts()).filter(
             (m) => !r.mountsBaseline.has(m),
+          )
+          // runsc keeps ONE nsfs null-netns mount per state root (FOLLOWUPS F-4): known and bounded, removed only by
+          // a separately logged manual exact-path step. It is reported on its own and never counted as clean.
+          const nullNetns = allNew.filter((m) => m.endsWith("/null-netns"))
+          const mounts = allNew.filter((m) => !m.endsWith("/null-netns"))
+          ev.add(
+            phase,
+            "NULL_NETNS_MOUNTS_KNOWN_F4",
+            nullNetns.length <= 1 ? "PASS" : "FAIL",
+            { count: nullNetns.length },
           )
           const net = await r.network()
           const clean =
@@ -786,7 +796,7 @@ describe.skipIf(!ENABLED)(
                   idempotencyKey: key("refuse"),
                   repository: PRODUCTION_SMOKE_REPOSITORY,
                   plan: PRODUCTION_SMOKE_BUILD_PLAN,
-                  runnerVersion: RUNNER_VERSION,
+                  runnerVersion: `${RUNNER_VERSION}-refuse`,
                   deadlineMs: 60 * 60_000,
                 },
                 newId,

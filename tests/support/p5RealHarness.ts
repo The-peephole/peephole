@@ -318,7 +318,7 @@ export async function readHostTruth(
       }
     }
     const leases = (await readdir(leaseDir, { withFileTypes: true })).filter(
-      (entry) => entry.isDirectory() && /^d+$/.test(entry.name),
+      (entry) => entry.isDirectory() && /^[0-9]+$/.test(entry.name),
     ).length
     return {
       bundles,

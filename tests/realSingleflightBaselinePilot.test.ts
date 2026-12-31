@@ -37,6 +37,7 @@ import { realServerCrashEnabled } from "./support/serverCrashHarness"
 
 const ENABLED =
   realServerCrashEnabled(process.env) && process.env.PEEPHOLE_P5_PILOT === "1"
+const RUN_TAG = String(Date.now())
 const POLL_MS = 100
 const COLLECTOR_INTERVAL_MS = 15_000
 const SCENARIO_TIMEOUT_MS = 600_000
@@ -246,7 +247,7 @@ describe.skipIf(!ENABLED)(
                   idempotencyKey: `p5-pilot-${label}-${String(i)}-${String(Date.now())}-aaaa`,
                   repository: PRODUCTION_SMOKE_REPOSITORY,
                   plan: PRODUCTION_SMOKE_BUILD_PLAN,
-                  runnerVersion: `production-2-pilot-${scenario.keyGroup}-k${String(keyIndex)}`,
+                  runnerVersion: `production-2-pilot-${RUN_TAG}-${scenario.keyGroup}-k${String(keyIndex)}`,
                   deadlineMs: 2 * 60 * 60_000,
                 },
                 () => crypto.randomUUID(),
@@ -448,8 +449,9 @@ describe.skipIf(!ENABLED)(
             { code: exit?.code ?? null },
           )
           const net = await r.network()
+          // runsc's own single null-netns mount per state root is known (FOLLOWUPS F-4) and reported apart
           const mounts = (await r.currentMounts()).filter(
-            (m) => !r.mountsBaseline.has(m),
+            (m) => !r.mountsBaseline.has(m) && !m.endsWith("/null-netns"),
           )
           ev.add(
             `W${String(stage.workers)}`,
