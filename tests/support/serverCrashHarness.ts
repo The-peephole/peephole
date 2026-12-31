@@ -281,6 +281,8 @@ export async function spawnOwnedServer(input: {
   environment: NodeJS.ProcessEnv
   nonce: string
   inspection?: ProcessInspection
+  /** Retained stdout lines (default 200); the baseline pilot keeps the structured worker log. */
+  maxStdoutLines?: number
 }): Promise<SpawnResult> {
   const executable = await realpath(process.execPath)
   const child = spawn(executable, ["--import", "tsx", input.entry], {
@@ -301,7 +303,8 @@ export async function spawnOwnedServer(input: {
     const lines = text.split("\n")
     partial = lines.pop() ?? ""
     for (const line of lines)
-      if (stdoutLines.length < MAX_STDOUT_LINES) stdoutLines.push(line)
+      if (stdoutLines.length < (input.maxStdoutLines ?? MAX_STDOUT_LINES))
+        stdoutLines.push(line)
   })
   // stderr is drained, never forwarded: startup errors can echo config.
   child.stderr?.resume()
