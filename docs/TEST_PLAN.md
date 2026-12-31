@@ -868,6 +868,7 @@ with before/after host snapshots; evidence is kept outside the repository.
 | M11 `realTemporaryDatabaseRuntime` | 7/7 |
 | M12 `realUserEnvironmentRuntime` | 13/13 (E1-E5, G1-G6, H2/H3) |
 | Combined `realCombinedEnvironmentRuntime` | 1/1, 10 stages PASS (`query` is a harness stage result, not a stored SQL/HTTP receipt) |
+| Real production server readiness R0-R3 (`realServerReadiness`, P4D, harness #95 at `4306169`) | R0, R1, R3 PASS; R2 PASS (OBSERVATION, CLEANUP, FINAL); one run on the third attempt; R3 HTTP 503 during the drain NOT_OBSERVED; no real disk filled; raw HTTP/log lines not stored |
 
 Host requirements learned or confirmed by these runs (the suites' gates are unchanged):
 
@@ -882,11 +883,14 @@ Host requirements learned or confirmed by these runs (the suites' gates are unch
   Remove the extra rule and `pg_ctl reload` (no restart) before the combined run.
 - `net.ipv4.ip_forward=1` is an M12/M11/combined precondition: set it temporarily and restore it.
 - Do not set `PEEPHOLE_GVISOR_BASE_ROOTFS` for the M12 and combined suites; M11 needs it (test-specific rootfs).
-- Structural leftovers that are not failures: empty `/run/netns` tmpfs mount, empty iptables tables,
+- Structural leftovers that are not failures: empty `/run/netns` tmpfs mount, empty iptables tables (IPv4 and IPv6 `filter`),
   the kernel's `dummy0` link, one runsc `null-netns` mount per default state root (F-4).
+- The readiness harness needs a clone owned by the user that runs it (root; never widen `safe.directory`) and existing netfilter tables
+  for the resource audit; both preconditions and the verified minimal initialisation are in the M12 runbook, section
+  "Preconditions verified at P4D".
 
-Not covered by these runs: `/readyz` against the real production server, disk pressure, the production
-kernel (F-2), failure-injected reapers, load.
+Not covered by these runs: the held-lease drain window and busy-lease soak of `/readyz` (R4/R5), database outage, real disk
+exhaustion, the production kernel (F-2), failure-injected reapers, load.
 
 ### Production-host safety for privileged real-gVisor suites
 

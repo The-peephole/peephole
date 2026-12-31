@@ -702,8 +702,11 @@ If a step fails or leaves residue, stop: preserve the evidence, do not retry or 
 ## Real production server readiness R0-R3 (`tests/realServerReadiness.test.ts`)
 
 Opt-in harness for `/healthz` and `/readyz` of the unmodified `services/production/server.ts`, using the same
-identity-verified child helpers as the B2 crash test (which it does not modify). **Not yet executed on a real
-host.** Verdict logic is in `tests/support/serverReadinessHarness.ts` and is covered by portable tests.
+identity-verified child helpers as the B2 crash test (which it does not modify). **Executed once on a real host
+(P4D, 2026-12-31): R0, R1, R2 and R3 PASS** on commit `4306169ba8cd827fbdaa9dcc6f3cb87535035729` (merged as #95),
+after two attempts that the environment blocked before any scenario ran; see
+"Preconditions verified at P4D" below. Verdict logic is in `tests/support/serverReadinessHarness.ts` and is covered
+by portable tests.
 
 | Scenario | Check |
 | --- | --- |
@@ -736,3 +739,40 @@ Evidence lines are `[b2-server-readiness-evidence] {...}` with fixed codes and c
 path, size or secret is written. Not covered: worker-heartbeat staleness, a stuck maintenance tick and a hung
 check (they cannot be induced safely without a product hook), the held-lease drain window and the busy-lease
 soak (needs the GitHub fixture), database outage.
+
+### Preconditions verified at P4D (real production server readiness run)
+
+Two attempts ended in the harness preflight, before any scenario, for reasons of the environment (no verdict, no evidence
+line). The third passed. These are the conditions that mattered:
+
+1. **A clone owned by the user that runs the tests.** The harness must run as root and reads the commit with `git rev-parse HEAD`.
+   In a clone owned by an unprivileged user git refuses ("detected dubious ownership") and the test ends with no evidence line.
+   Create the clone as root (for example under `/root`, mode 0700, from a verified `git bundle`), check the owner, the exact HEAD,
+   the git top level and a clean tree, and verify that plain `git rev-parse HEAD` works for root. **Do not weaken git's
+   protection**: no `safe.directory` entry (global, system or through `GIT_CONFIG_*`), and no `chown` of someone else's clone.
+   Confirm the `git config` entries stay untouched.
+2. **netfilter tables must exist for the resource audit.** The existing audit (`tests/support/m12ResourceAudit.ts`) accepts "no
+   firewall rules" only if `iptables-save` and `ip6tables-save` print a `COMMIT` line, never from an empty output. A freshly booted
+   WSL (iptables 1.8.x on the nf_tables backend) has no table yet, so the harness stops with `RESOURCE_AUDIT_RULES_EMPTY`;
+   read-only commands such as `iptables -S` do not create the tables. Earlier suites passed because the product's own network
+   code, or the M11 suite before M12, had already created them. Do not change the audit.
+   **Minimal initialisation used at P4D (needs the owner's approval for the run):**
+   - record `iptables -V`, `iptables-save`, `ip6tables-save`, `iptables -S`, `ip6tables -S` and `nft list ruleset` first, and stop
+     unless there are 0 rule lines, the backend is nf_tables, the chosen chain name is unused and no sandbox or container-runtime
+     process is alive;
+   - for IPv4 and then IPv6 create one uniquely named test-owned user chain in the `filter` table and delete exactly that chain at
+     once (`-t filter -N <name>`, `-t filter -X <name>`); never attach it, never add or change a rule or a policy, never flush, never
+     delete another chain, never change the backend or unload a module;
+   - proof required before the real run: both `save` outputs contain `COMMIT`, 0 rule lines in both families, default policies
+     still ACCEPT, the temporary chain is in no output, no other user chain, backend, modules and links unchanged, and the existing
+     `networkState()` returns `{"namespaces":0,"links":0,"rules":0}`. If any of this cannot be shown, do not run the test.
+   - the empty `filter` tables stay afterwards. Record them as a **structural change**, not as a test-owned resource; they are
+     removed only by a WSL restart. Do not unload kernel modules or flush the firewall to remove them.
+3. **Everything else of the M12 contract is unchanged**: test parent and new rootfs, a dedicated empty database
+   `peephole_b2_test*` with a login-only role, the verified `runsc` not installed system-wide, `net.ipv4.ip_forward=1` only during the
+   run, one run, no retry, host snapshots before and after, test-owned resources removed by exact path afterwards.
+4. **Reading the result.** Decide from the six evidence lines (R0, R1, R3 and the R2 `OBSERVATION`/`CLEANUP`/`FINAL`), not from
+   the exit code of the test process. The harness stores verdicts with fixed codes and counters; **the raw HTTP exchanges and the
+   server's log lines are not stored**. R3's "HTTP 503 during the drain" is recorded as OBSERVED or NOT_OBSERVED: at P4D it was
+   NOT_OBSERVED (an idle server closes its listener within milliseconds), which is allowed and must not be reported as observed.
+   The R2 phase changes only the child process's `PEEPHOLE_HOST_DISK_RESERVE_BYTES`; no real disk is filled.
