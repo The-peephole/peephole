@@ -494,6 +494,8 @@ and each leaves product behaviour unchanged:
 | S5b | a typed error for "insufficient host disk space" in `createAllocation`, so a refusal is not recognised by message text | M5 |
 | S6 | job-store terminal update (`complete`/`fail`) returning the elapsed time computed by the database clock | M6 |
 
+**S4 as implemented:** `ReadinessProbe.snapshot()` returns a fresh, deeply frozen `{ shuttingDown, ready, checks: [{ name, state: ok|failing|unknown, ageMs }] }` from results the existing `evaluate` already produced. It runs no check, starts no timer and never touches the cache, the timeouts, the log or the answer of `isReady()`. A check that has not finished an evaluation is `unknown` (not failing); a thrown, timed-out or still-outstanding check is `failing`, exactly as `/readyz` judges it. During shutdown `ready` is `false` and `shuttingDown` is `true` at once (as `isReady()`), results of an evaluation that finishes after shutdown began are not recorded (as the cache), and earlier results stay as they were. Tests: `tests/readinessSnapshot.test.ts`.
+
 ### 11.4 Completion conditions (a milestone is done only when all hold)
 
 1. format, lint, typecheck, `npm test`, build and the PostgreSQL CI job pass on the PR's final commit.

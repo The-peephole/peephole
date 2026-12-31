@@ -26,6 +26,32 @@ export interface ReadinessProbeOptions {
 
 const NAME = /^[a-z][a-z.]{0,39}$/
 
+/**
+ * What the probe last concluded for one check, as read by the metrics mirror
+ * (docs/METRICS_DESIGN.md, S4). `unknown` means no evaluation has finished
+ * for it yet (start-up): it is not "failing" and not "ok".
+ */
+export type ReadinessCheckState = "ok" | "failing" | "unknown"
+
+export interface ReadinessCheckSnapshot {
+  readonly name: string
+  readonly state: ReadinessCheckState
+  /** Milliseconds (probe clock) since that result, or undefined while unknown. */
+  readonly ageMs: number | undefined
+}
+
+export interface ReadinessSnapshot {
+  /** Shutdown has begun: the probe answers "not ready" whatever the checks said. */
+  readonly shuttingDown: boolean
+  /**
+   * What `isReady()` would answer without running anything: false while
+   * shutting down, the last overall result otherwise, `unknown` before the
+   * first evaluation finished.
+   */
+  readonly ready: boolean | "unknown"
+  readonly checks: readonly ReadinessCheckSnapshot[]
+}
+
 export class ReadinessProbe {
   private readonly checks: readonly ReadinessCheck[]
   private readonly cacheMs: number
@@ -38,6 +64,9 @@ export class ReadinessProbe {
   /** Runs that have not settled yet, at most one per check. */
   private readonly outstanding = new Map<string, Promise<boolean>>()
   private lastSignature: string | undefined
+  /** Last result per check and overall; only ever written by `evaluate`. */
+  private readonly lastResults = new Map<string, { ok: boolean; at: number }>()
+  private lastReady: boolean | undefined
 
   constructor(options: ReadinessProbeOptions) {
     for (const check of options.checks) {
@@ -79,6 +108,33 @@ export class ReadinessProbe {
     return this.shuttingDown ? false : ready
   }
 
+  /**
+   * Read-only view of the last results. Runs no check, starts no timer, does
+   * not touch the cache, the timeouts or the log, and returns fresh frozen
+   * data, so nothing outside can change the probe through it.
+   */
+  snapshot(): ReadinessSnapshot {
+    const now = this.now()
+    return Object.freeze({
+      shuttingDown: this.shuttingDown,
+      ready: this.shuttingDown ? false : (this.lastReady ?? "unknown"),
+      checks: Object.freeze(
+        this.checks.map((check) => {
+          const last = this.lastResults.get(check.name)
+          return Object.freeze({
+            name: check.name,
+            state: (last === undefined
+              ? "unknown"
+              : last.ok
+                ? "ok"
+                : "failing") as ReadinessCheckState,
+            ageMs: last === undefined ? undefined : Math.max(0, now - last.at),
+          })
+        }),
+      ),
+    })
+  }
+
   private async evaluate(): Promise<boolean> {
     const results = await Promise.all(
       this.checks.map(async (check) => ({
@@ -89,7 +145,11 @@ export class ReadinessProbe {
     const failing = results.filter((r) => !r.ok).map((r) => r.name)
     const ready = failing.length === 0
     if (!this.shuttingDown) {
-      this.cached = { at: this.now(), ready }
+      const at = this.now()
+      for (const result of results)
+        this.lastResults.set(result.name, { ok: result.ok, at })
+      this.lastReady = ready
+      this.cached = { at, ready }
       const signature = failing.join(",")
       if (signature !== this.lastSignature) {
         this.lastSignature = signature
