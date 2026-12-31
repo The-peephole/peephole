@@ -1,6 +1,6 @@
 # Metrics M4: real-host integration verification plan (not run; needs the owner's approval)
 
-Status: **a plan only.** Nothing in this document was executed. The portable and PostgreSQL-CI evidence for M4 is in `tests/collector.test.ts`,
+Status: **executed once on `4c04f0d7543de90e620cb626b2e929a2a07e342b` (2026-12-31); results in `C:\dev\evidence\peephole\P5-METRICS-M4-REAL\RESULTS.md`** (an earlier attempt on `be64583` was ended by a harness defect and is kept). The plan text below is the design that was run; section 6 is its final form. The portable and PostgreSQL-CI evidence for M4 is in `tests/collector.test.ts`,
 `tests/sharedStateCollector.test.ts`, `tests/processAndReadinessCollectors.test.ts`, `tests/metricsCollectorsRuntime.test.ts` and
 `tests/postgresMetricsCollector.test.ts` (run by `npm run test:postgres`); it is not a substitute for the items below.
 
