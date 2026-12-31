@@ -20,6 +20,27 @@ export interface PreviewPlanResolver {
   ): Promise<BuildPlan | null>
 }
 
+/**
+ * What a terminal update reports to its optional observer: the job really moved
+ * from an active status to `ready` or `failed` in this update and the change
+ * is committed. Never given for a no-op, a replay of a terminal job, a
+ * rejected transition or a rolled-back update.
+ */
+export interface PreviewJobTerminalTransition {
+  readonly result: "ready" | "failed"
+  /**
+   * Admission to this terminal state on the database clock only (the queue
+   * row's own creation time against the statement's clock), so no application
+   * clock is mixed in. Absent when the store cannot tell (no queue row, a store
+   * without a database clock): unknown, never a made-up 0.
+   */
+  readonly elapsedMs?: number
+}
+
+export type PreviewJobTerminalObserver = (
+  transition: PreviewJobTerminalTransition,
+) => void
+
 export interface PreviewJobStore {
   get(jobId: string): Promise<StoredPreviewJob | null>
   getByIdempotencyKey(
@@ -32,10 +53,43 @@ export interface PreviewJobStore {
     requestFingerprint: string
     job: StoredPreviewJob
   }): Promise<{ created: boolean; job: StoredPreviewJob; enqueued?: boolean }>
+  /**
+   * `onTerminal` is optional observability: called at most once, after the
+   * update committed, only for a real active -> ready|failed transition. It
+   * adds no query, cannot change the stored job or the returned value, and an
+   * exception it throws is swallowed.
+   */
   update(
     jobId: string,
     update: (current: StoredPreviewJob) => StoredPreviewJob,
+    onTerminal?: PreviewJobTerminalObserver,
   ): Promise<StoredPreviewJob>
+}
+
+/** Statuses from which a job has not finished yet. */
+export const ACTIVE_JOB_STATUSES: ReadonlySet<StoredPreviewJob["status"]> =
+  new Set(["queued", "fetching", "installing", "building", "publishing"])
+
+/** The terminal transition of an update, or undefined when it was not one. */
+export function terminalTransitionOf(
+  before: StoredPreviewJob["status"],
+  after: StoredPreviewJob["status"],
+): PreviewJobTerminalTransition["result"] | undefined {
+  if (!ACTIVE_JOB_STATUSES.has(before)) return undefined
+  return after === "ready" || after === "failed" ? after : undefined
+}
+
+/** Calls an observer so that nothing it does can reach the caller. */
+export function notifyTerminal(
+  observer: PreviewJobTerminalObserver | undefined,
+  transition: PreviewJobTerminalTransition,
+): void {
+  if (!observer) return
+  try {
+    observer(transition)
+  } catch {
+    // observability never changes a job's outcome
+  }
 }
 
 export interface PreviewQueue {

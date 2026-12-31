@@ -1,3 +1,4 @@
+import { notifyTerminal, terminalTransitionOf } from "./ports"
 import type {
   PreviewArtifactReference,
   PreviewRequester,
@@ -9,6 +10,7 @@ import type {
   PreviewArtifactCache,
   PreviewArtifactSigner,
   PreviewJobStore,
+  PreviewJobTerminalObserver,
   PreviewQueue,
   PreviewQuota,
   StoredPreviewJob,
@@ -100,6 +102,7 @@ export class InMemoryPreviewJobStore implements PreviewJobStore {
   async update(
     jobId: string,
     update: (current: StoredPreviewJob) => StoredPreviewJob,
+    onTerminal?: PreviewJobTerminalObserver,
   ): Promise<StoredPreviewJob> {
     const current = this.jobs.get(jobId)
 
@@ -107,8 +110,12 @@ export class InMemoryPreviewJobStore implements PreviewJobStore {
       throw new PreviewControlError("NOT_FOUND", "Preview job not found.", 404)
     }
 
+    const before = current.status
     const updated = update(clone(current))
     this.jobs.set(jobId, clone(updated))
+    // no database clock here: a terminal transition is reported without a duration
+    const result = terminalTransitionOf(before, updated.status)
+    if (result) notifyTerminal(onTerminal, { result })
     return clone(updated)
   }
 }

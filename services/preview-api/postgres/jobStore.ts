@@ -1,6 +1,12 @@
 import type { QueryResultRow } from "pg"
 
-import type { PreviewJobStore, StoredPreviewJob } from "../ports"
+import {
+  notifyTerminal,
+  terminalTransitionOf,
+  type PreviewJobStore,
+  type PreviewJobTerminalObserver,
+  type StoredPreviewJob,
+} from "../ports"
 import { PreviewControlError } from "../errors"
 import type { PostgresDatabase, SqlExecutor } from "./database"
 
@@ -20,6 +26,8 @@ interface PreviewJobRow extends QueryResultRow {
   created_at: Date | string
   updated_at: Date | string
   expires_at: Date | string
+  /** Only on the RETURNING of a terminal update; database clock, ms. */
+  terminal_elapsed_ms?: number | null
 }
 
 const SELECT_JOB = `
@@ -136,8 +144,12 @@ export class PostgresPreviewJobStore implements PreviewJobStore {
   async update(
     jobId: string,
     update: (current: StoredPreviewJob) => StoredPreviewJob,
+    onTerminal?: PreviewJobTerminalObserver,
   ): Promise<StoredPreviewJob> {
-    return this.database.transaction(async (client) => {
+    let observed:
+      { result: "ready" | "failed"; elapsedMs: number | undefined } | undefined
+    const stored = await this.database.transaction(async (client) => {
+      observed = undefined
       const selected = await client.query<PreviewJobRow>(
         `${SELECT_JOB} WHERE id = $1 FOR UPDATE`,
         [jobId],
@@ -154,15 +166,29 @@ export class PostgresPreviewJobStore implements PreviewJobStore {
 
       const next = update(toStoredJob(current))
       assertImmutableIdentity(current, next)
-      return persistUpdate(client, next)
+      const persisted = await persistUpdate(client, next)
+      const result = terminalTransitionOf(current.status, next.status)
+      if (result) {
+        observed = { result, elapsedMs: persisted.elapsedMs }
+      }
+      return persisted.job
     })
+    // only after the transaction committed: a rolled-back update is never observed
+    if (observed) {
+      const { result, elapsedMs } = observed
+      notifyTerminal(
+        onTerminal,
+        elapsedMs === undefined ? { result } : { result, elapsedMs },
+      )
+    }
+    return stored
   }
 }
 
 async function persistUpdate(
   client: SqlExecutor,
   job: StoredPreviewJob,
-): Promise<StoredPreviewJob> {
+): Promise<{ job: StoredPreviewJob; elapsedMs: number | undefined }> {
   const result = await client.query<PreviewJobRow>(
     `
       UPDATE peephole_preview_jobs
@@ -177,7 +203,20 @@ async function persistUpdate(
           updated_at = $10,
           expires_at = $11
       WHERE id = $1
-      RETURNING *
+      RETURNING *,
+        -- Admission to this terminal state, on the database clock only (the queue
+        -- row was created with now() in the admission transaction). NULL, not 0,
+        -- when there is no queue row; computed in the statement that already runs.
+        CASE
+          WHEN peephole_preview_jobs.status IN ('ready', 'failed') THEN (
+            SELECT GREATEST(
+              0,
+              EXTRACT(EPOCH FROM (clock_timestamp() - queue.created_at)) * 1000
+            )::double precision
+            FROM peephole_preview_queue AS queue
+            WHERE queue.job_id = peephole_preview_jobs.id
+          )
+        END AS terminal_elapsed_ms
     `,
     [
       job.id,
@@ -203,7 +242,14 @@ async function persistUpdate(
     )
   }
 
-  return toStoredJob(row)
+  const elapsed = row.terminal_elapsed_ms
+  return {
+    job: toStoredJob(row),
+    elapsedMs:
+      typeof elapsed === "number" && Number.isFinite(elapsed) && elapsed >= 0
+        ? elapsed
+        : undefined,
+  }
 }
 
 function jobValues(input: {
