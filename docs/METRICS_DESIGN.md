@@ -241,6 +241,26 @@ confirmed in milestone M3.) `/healthz` and `/readyz` are counted like any route;
 All of these are refreshed together by one collector run (section 8) and exported with their age (`peephole_collector_age_seconds{collector}`) so a stale value
 is visible rather than silently wrong.
 
+#### 6.4.1 M4 as implemented
+
+**Collector model** (`services/observability/collector.ts`): one runner, three collectors `shared_db`, `process`, `readiness` (interval 15 s, timeout 5-10 s, always shorter than the interval). Nothing runs unless metrics are on **and** the listener is up (`start()` after a successful bind); `stop()` clears every timer and the event-loop sampling, waits for a running run for at most 2 s and never throws. Per collector: one run at a time; a timeout counts `timeout`, keeps the previous values, and **does not free the slot** (no further run starts until the unfinished one really ends; its late result is discarded); a failed run keeps the previous values and sets `last_run_ok 0`; a successful run commits all values or none, and a series it does not report becomes unknown; a value older than 4 intervals is omitted; ages use the monotonic clock. The scrape path calls only `freshen()` (ages and omission, memory only) and never a collector.
+
+**Database contract** (`sharedStateCollector.ts`): one connection of the product pool (the pool's `connectionTimeoutMillis` of 5 s bounds the wait), one READ ONLY transaction: `SET TRANSACTION READ ONLY`, then `SET LOCAL statement_timeout = 3000`, `lock_timeout = 500`, `idle_in_transaction_session_timeout = 5000`; ten statements, only SELECT and SET LOCAL (a test holds every statement to that allowlist; no `FOR UPDATE`), an overall budget of 8 s checked between statements, the connection released by the pool wrapper on success, error and timeout. Every age is computed by the database (`now()`).
+
+**Definitions** (checked against the real tables, not assumed):
+- `queue_depth{family,state}`: `queued` = status queued and `available_at <= now()` (runnable now); `delayed` = status queued and `available_at` still in the future (a released retry; not waiting work); `leased` = status leased with an unexpired lease. `cancelled` rows are not counted. `queue_expired_leases` = leased with `lease_expires_at <= now()`: the claim query hands those out again, so they count as runnable work.
+- `queue_oldest_available_age_seconds` = now minus the oldest of (queued and available) and (leased and expired, from its lease expiry), the same `runnable_since` the worker's own queue-wait uses; **0 when nothing waits** (a real, observed zero).
+- Families: `static` (`peephole_preview_queue`) and `fullstack` (`peephole_fullstack_queue`) have PostgreSQL queues. **The backend runtime queue is in memory** (`InMemoryBackendRuntimeQueue`), so `family="backend"` queue series stay unknown (omitted), not zero; the backend family appears only in `worker_loops`.
+- `preview_jobs_active{status}`: jobs of `peephole_preview_jobs` whose stored status is one of the five non-terminal values. Job expiry is lazy (a job is marked failed or expired when someone reads it past `expires_at`), so a stale row can still count until then; the gauge says what is stored.
+- Duplicates use the build **cache key** exactly as the control plane defines it: jobs sharing a `cache_key` among the active set, `inflight_duplicate_jobs` = surplus jobs (sum of n-1), `inflight_duplicate_keys` = groups with n > 1; cache hits are born `ready` and never count. `max_active_jobs_per_requester` is one integer; no requester id, cache key, job id or payload leaves a statement.
+- Artifact cache: `entries` = rows with `expires_at > now()`, `expired_unpurged` = rows already expired (purge lag).
+- `worker_loops{family,state}` counts the process's own loop trackers (five states, three families), a per-process fact never summed; a family without trackers is omitted.
+- `readiness_check_ok{check}` mirrors `ReadinessProbe.snapshot()` (S4): 1/0 per fixed check name, omitted while unknown and once a result is older than 4 intervals (the probe is refreshed only when `/readyz` is polled). The mirror runs no check and starts nothing in the probe.
+- Process series come from `process.memoryUsage.rss()`, `memoryUsage().heapUsed`, `process.uptime()` and a `monitorEventLoopDelay` window that exists only between `start` and `stop` and is reset after each read (a window without samples is unknown).
+- **Not in M4:** the GitHub quota and cache series (they need a gateway accessor and event counters) and the host collectors (M5).
+
+**Rules that did not change:** shared gauges are `one-source` (never added across processes), per-process series `per-process`; stale or failed collection is never a zero.
+
 ### 6.5 Host resources (`peephole_host_`, worker side)
 
 | Metric | Type | Labels | Source | Status |
@@ -325,13 +345,16 @@ histogram uses its own 9 bounds (12 lines per combination).
 | Worker, existing aggregator (25 counters + 7 histogram combinations x 18) | 151 | 126 | M1 |
 | Process scrape counters and `build_info` | 4 | 0 | M2 |
 | API and admission (52 request counters, 11 duration combinations x 12, in-flight, 13 admission results) | 198 | 132 | M3 |
-| Shared PostgreSQL gauges (22), process and readiness gauges (16), collector freshness (36), worker loops (15) | 89 | 0 | M4 |
+| Shared PostgreSQL gauges (25), process gauges (6), readiness mirror (6), worker loops (15), freshness of 3 collectors (18) | 70 | 0 | M4 (as implemented, see 6.4.1) |
+| Deferred out of the original M4: freshness of `host_sandbox`, `host_network` and `github` (18), GitHub quota and cache series (4) | 22 | 0 | M5 / the GitHub change |
 | Host resources and maintenance | 34 | 0 | M5 |
 | Job duration (2 x 18), lease recovery, end-to-end latency (3 x 18) | 91 | 90 | M6 |
 | **Total of the full v1 catalogue** | **567** | **348** | |
-| Cumulative after M1 / M2 / M3 / M4 / M5 / M6 | 151 / 155 / 353 / 442 / 476 / 567 | | |
+| Cumulative after M1 / M2 / M3 / M4 / M5 / M6 | 151 / 155 / 353 / **423** / 476 / 567 | | |
 
-<!-- series-count m1=151 m2=155 m3=353 full-v1=567 cap=600 -->
+The original plan counted 442 after M4. M4 as implemented is **423**: +3 for the `delayed` queue state (a queued row whose `available_at` is still in the future is not waiting work), -4 for the GitHub quota and cache series and -18 for the freshness series of the three collectors that do not exist yet (they would report `runs_total 0` for something that never runs). The 22 series move to M5 (host collectors) and to the GitHub change; the full-v1 total stays 567. The test asserts 423 against the catalogue and this marker.
+
+<!-- series-count m1=151 m2=155 m3=353 m4=423 full-v1=567 cap=600 -->
 
 Findings:
 
@@ -460,7 +483,7 @@ Not isolated, as section 9 says: the listener shares the event loop, heap and CP
 | M1 | fixed-series registry (Counter, Gauge, Histogram), the adapter over the existing `workerMetrics` snapshot, the Prometheus text formatter, series and output limits; **pure code, not wired into the product** | 151 |
 | M2 | loopback listener (off by default), configuration validation, production wiring of the existing worker series, scrape counters, `build_info`; **measurement of registry memory, render cost and event-loop effect** | 155 |
 | M3 | HTTP route classification and admission counters (`static` only in v1) | 353 |
-| M4 | collector, shared PostgreSQL gauges (common queue and worker-state series for all three families), process gauges, readiness mirror, collector freshness series | 442 |
+| M4 | collector, shared PostgreSQL gauges (queue and job state; the backend family has no PostgreSQL queue), process gauges, worker loops, readiness mirror, freshness of the three collectors that exist (requires S4, #101) | 423 (design: 442, see 8.1) |
 | M5 | host gauges (sandbox disk, leases, free bytes, headroom), maintenance series | 476 |
 | M6 | baselines for the next features: job duration, lease recovery, end-to-end latency (database clock), in-flight duplicates | 567 |
 

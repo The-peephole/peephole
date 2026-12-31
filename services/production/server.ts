@@ -357,6 +357,18 @@ async function main(): Promise<void> {
       productionConfig.artifactTlsAskPort,
     ],
     workerMetrics: workerObservability.metrics,
+    // M4 collectors: background reads only (shared state through the product
+    // pool in short READ ONLY transactions, the readiness probe's last results,
+    // this process, the worker loop states). None exists when metrics are off.
+    collectors: {
+      database,
+      readiness,
+      workerLoops: {
+        static: staticActivity,
+        backend: [backendActivity],
+        fullstack: [fullStackActivity],
+      },
+    },
     version: readPackageVersion,
     log: (line) => console.log(line),
   })

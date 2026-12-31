@@ -252,9 +252,16 @@ export interface ExpositionFacts {
 }
 
 const EXPOSITION_TYPE = "text/plain; version=0.0.4; charset=utf-8"
-/** M3 catalogue: 12 worker families + 4 own + 4 HTTP/admission families, 353 series. */
-const EXPECTED_SAMPLES = 353
-const EXPECTED_FAMILIES = 20
+/**
+ * M4 catalogue: 39 families (12 worker, 4 own, 4 HTTP/admission, 19 collector
+ * and state). Samples: counters and event-recorded series are always present
+ * (362 with no collector value yet: 151 worker + 4 own + 198 HTTP and admission
+ * + 9 collector run counters); gauges the collectors have not set (or that are
+ * stale) are omitted, never zero, up to the 423 of the full catalogue.
+ */
+const EXPECTED_FAMILIES = 39
+const MIN_SAMPLES = 362
+const MAX_SAMPLES = 423
 
 /** Judges the text with the strict parser, never with the formatter's own view. */
 export function inspectExposition(
@@ -289,7 +296,11 @@ export function inspectExposition(
     families.find((f) => f.name === "peephole_build_info")?.samples[0]?.labels
       .version ?? null
   const hasWorkerFamilies =
-    families.filter((f) => f.name.startsWith("peephole_worker_")).length === 12
+    families.filter(
+      (f) =>
+        f.name.startsWith("peephole_worker_") &&
+        f.name !== "peephole_worker_loops",
+    ).length === 12
   const facts: ExpositionFacts = {
     families: families.length,
     samples,
@@ -298,7 +309,11 @@ export function inspectExposition(
     hasWorkerFamilies,
   }
   const detail = { families: families.length, samples }
-  if (families.length !== EXPECTED_FAMILIES || samples !== EXPECTED_SAMPLES)
+  if (
+    families.length !== EXPECTED_FAMILIES ||
+    samples < MIN_SAMPLES ||
+    samples > MAX_SAMPLES
+  )
     return { observation: fail("SCRAPE_SERIES_COUNT", detail), facts }
   if (!hasWorkerFamilies)
     return {

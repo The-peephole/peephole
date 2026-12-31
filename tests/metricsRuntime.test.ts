@@ -226,11 +226,12 @@ describe("the exposition", () => {
     const first = await scrape(port)
     expect(first.status).toBe(200)
     const families = parseExposition(first.text)
-    expect(families).toHaveLength(12 + 4 + 4)
+    expect(families).toHaveLength(12 + 4 + 4 + 19)
     const lineCount = first.text
       .split("\n")
       .filter((l) => l !== "" && !l.startsWith("#")).length
-    expect(lineCount).toBe(151 + 3 + 1 + 198)
+    // no collector has run yet: only the always-present series (the 9 collector run counters are real zeros)
+    expect(lineCount).toBe(151 + 3 + 1 + 198 + 9)
     expect(first.text).toContain("peephole_worker_jobs_started_total 1\n")
     expect(first.text).toContain(
       'peephole_worker_job_errors_total{code="BUILD_FAILED"} 1\n',
@@ -318,7 +319,7 @@ describe("failures stay inside the metrics endpoint", () => {
     const response = await scrape(port)
     expect(response.status).toBe(200)
     const families = parseExposition(response.text)
-    expect(families).toHaveLength(20)
+    expect(families).toHaveLength(39)
     expect(
       families.find((f) => f.name === "peephole_worker_jobs_started_total")
         ?.samples,
@@ -549,7 +550,7 @@ describe("request observers of the runtime (M3)", () => {
       expect(runtime.admission).toBeUndefined()
     }
   })
-  it("feed the same registry the scrape reads, and the exposition stays strict with 353 series", async () => {
+  it("feed the same registry the scrape reads, and the exposition stays strict (362 always-present series before any collector value)", async () => {
     const port = await freeLoopbackPort()
     const { runtime } = compose(envOn(port))
     await runtime.start()
@@ -576,10 +577,10 @@ describe("request observers of the runtime (M3)", () => {
       'peephole_admission_total{family="static",result="replay"} 1\n',
     )
     expect(response.text).toContain("peephole_http_requests_in_flight 1\n")
-    expect(parseExposition(response.text)).toHaveLength(12 + 4 + 4)
+    expect(parseExposition(response.text)).toHaveLength(12 + 4 + 4 + 19)
     const lines = response.text
       .split("\n")
       .filter((l) => l !== "" && !l.startsWith("#")).length
-    expect(lines).toBe(353)
+    expect(lines).toBe(362)
   })
 })

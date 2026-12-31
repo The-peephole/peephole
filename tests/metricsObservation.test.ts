@@ -187,7 +187,7 @@ describe("against the real metrics listener", () => {
       })
       expect(inspected.observation).toMatchObject({
         verdict: "PASS",
-        detail: { families: 20, samples: 353 },
+        detail: { families: 39, samples: 362 },
       })
       values.push(inspected.facts?.scrapes ?? null)
     }

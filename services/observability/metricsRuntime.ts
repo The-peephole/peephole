@@ -1,3 +1,21 @@
+import {
+  createCollectorRunner,
+  eraseCollector,
+  type CollectorDefinition,
+  type CollectorRunner,
+  type CollectorRunnerOptions,
+} from "./collector"
+import { collectorMetricDefinitions } from "./collectorMetrics"
+import {
+  createProcessCollector,
+  nodeProcessSources,
+  type ProcessSources,
+} from "./processCollector"
+import { createReadinessMirror, type ReadinessSource } from "./readinessMirror"
+import {
+  createSharedStateCollector,
+  type SharedStateReader,
+} from "./sharedStateCollector"
 import { createHttpMetrics } from "./httpMetrics"
 import { readMetricsConfig, METRICS_BIND_HOST } from "./metricsConfig"
 import type { HttpRequestObserver } from "../preview-api/nodeHttpServer"
@@ -61,6 +79,27 @@ export interface MetricsRuntimeOptions {
   readonly version: () => unknown
   /** Receives fixed lines only (never an environment value, a path or an error message). */
   readonly log: (line: string) => void
+  /**
+   * Background collectors (M4). Absent or empty: none run. They start only
+   * after the listener is up, and never exist when metrics are off.
+   */
+  readonly collectors?: {
+    /** The product pool, read through short READ ONLY transactions by the `shared_db` collector. */
+    readonly database?: SharedStateReader
+    /** `ReadinessProbe.snapshot()` only: the mirror never runs a check. */
+    readonly readiness?: ReadinessSource
+    readonly workerLoops?: ProcessSources["loops"]
+    readonly intervalMs?: number
+    /** Tests: replace the real process sources or the runner clocks. */
+    readonly processSources?: ProcessSources
+    readonly runner?: Partial<
+      Pick<
+        CollectorRunnerOptions,
+        "now" | "wallNow" | "staleFactor" | "stopWaitMs" | "initialDelayMs"
+      >
+    >
+    readonly timeoutMs?: number
+  }
   readonly serverOptions?: Partial<
     Pick<MetricsServerOptions, "limits" | "createServer">
   >
@@ -94,7 +133,11 @@ export function composeMetricsRuntime(
     }
 
     const version = safeVersionLabel(options.version())
-    const own = [...selfMetricDefinitions(version), ...httpMetricDefinitions()]
+    const own = [
+      ...selfMetricDefinitions(version),
+      ...httpMetricDefinitions(),
+      ...collectorMetricDefinitions(),
+    ]
     const registry = createMetricsRegistry(own)
     registry.set("peephole_build_info", { version }, 1)
     const httpMetrics = createHttpMetrics(registry)
@@ -103,8 +146,43 @@ export function composeMetricsRuntime(
       ...WORKER_METRIC_DEFINITIONS,
     ])
 
+    let runner: CollectorRunner | undefined
+    let processSources: ProcessSources | undefined
+    let stopping = false
+    const startCollectors = (): void => {
+      const spec = options.collectors
+      if (!spec || stopping) return
+      const timing = {
+        intervalMs: spec.intervalMs,
+        timeoutMs: spec.timeoutMs,
+      }
+      const definitions: CollectorDefinition<unknown>[] = []
+      if (spec.database)
+        definitions.push(
+          eraseCollector(createSharedStateCollector(spec.database, timing)),
+        )
+      processSources =
+        spec.processSources ?? nodeProcessSources(spec.workerLoops ?? {})
+      definitions.push(
+        eraseCollector(createProcessCollector(processSources, timing)),
+      )
+      if (spec.readiness)
+        definitions.push(
+          eraseCollector(createReadinessMirror(spec.readiness, timing)),
+        )
+      processSources.eventLoop.enable()
+      runner = createCollectorRunner({
+        registry,
+        collectors: definitions,
+        ...spec.runner,
+      })
+      runner.start()
+    }
+
     const render = (): RenderResult => {
       try {
+        // memory only: ages and stale values of the collectors, no I/O
+        runner?.freshen()
         const worker = workerSnapshotToMetrics(options.workerMetrics.snapshot())
         const joined = combineSnapshots(registry.snapshot(), worker)
         if (!joined.ok) return { ok: false, reason: "INVALID_SNAPSHOT" }
@@ -148,6 +226,14 @@ export function composeMetricsRuntime(
           log(
             `[peephole] metrics listening on http://${METRICS_BIND_HOST}:${String(port)}/metrics (loopback only)`,
           )
+          // collectors only run for a listener that is actually up
+          if (server.listening) {
+            try {
+              startCollectors()
+            } catch {
+              log("[peephole] metrics collectors not started")
+            }
+          }
         } catch (error) {
           log(
             `[peephole] metrics listener not started (code=${safeErrorCode(error)})`,
@@ -155,6 +241,16 @@ export function composeMetricsRuntime(
         }
       },
       async stop() {
+        const firstStop = !stopping
+        stopping = true
+        try {
+          if (firstStop) {
+            await runner?.stop()
+            processSources?.eventLoop.disable()
+          }
+        } catch {
+          // a collector can never block or fail shutdown
+        }
         try {
           await server.stop()
         } catch {
