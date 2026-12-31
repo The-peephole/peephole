@@ -375,6 +375,76 @@ describe("the formatter does not trust its input", () => {
   })
 })
 
+describe("the output boundary of the generic formatter", () => {
+  const good = (): MetricFamilySnapshot => ({
+    name: "peephole_t_events_total",
+    type: "counter",
+    help: "Test counter.",
+    labelNames: [],
+    samples: [{ labels: [], value: 1 }],
+  })
+  const invalid = { ok: false, reason: "INVALID_SNAPSHOT" }
+
+  it("requires the snapshot schema", () => {
+    const withSchema = (schema: unknown) =>
+      ({ schema, families: [good()] }) as unknown as MetricsSnapshot
+    expect(render(withSchema("peephole.metrics-snapshot.v1")).ok).toBe(true)
+    for (const schema of [
+      "something-else",
+      "peephole.metrics-snapshot.v2",
+      "",
+      undefined,
+      null,
+      1,
+    ])
+      expect(render(withSchema(schema))).toEqual(invalid)
+    expect(
+      render({ families: [good()] } as unknown as MetricsSnapshot),
+    ).toEqual(invalid)
+  })
+  it("refuses a histogram and a gauge that meet at a derived name, in either order", () => {
+    const histogram: MetricFamilySnapshot = {
+      name: "peephole_latency",
+      type: "histogram",
+      help: "H.",
+      labelNames: [],
+      buckets: [1],
+      samples: [{ labels: [], bucketCounts: [1, 0], count: 1, sum: 0.5 }],
+    }
+    for (const suffix of ["_sum", "_count", "_bucket"]) {
+      const gauge: MetricFamilySnapshot = {
+        name: `peephole_latency${suffix}`,
+        type: "gauge",
+        help: "G.",
+        labelNames: [],
+        samples: [{ labels: [], value: 1 }],
+      }
+      const snapshot = (...families: MetricFamilySnapshot[]) =>
+        ({
+          schema: "peephole.metrics-snapshot.v1",
+          families,
+        }) as MetricsSnapshot
+      expect(render(snapshot(histogram, gauge))).toEqual(invalid)
+      expect(render(snapshot(gauge, histogram))).toEqual(invalid)
+    }
+  })
+  it("stays general: a well-formed family that no catalogue knows is still rendered (the trusted renderer is the product boundary)", () => {
+    const result = render({
+      schema: "peephole.metrics-snapshot.v1",
+      families: [
+        {
+          name: "peephole_whatever_total",
+          type: "counter",
+          help: "Anything well formed.",
+          labelNames: ["code"],
+          samples: [{ labels: ["NEW_CODE"], value: 1 }],
+        },
+      ],
+    } as MetricsSnapshot)
+    expect(result.ok).toBe(true)
+  })
+})
+
 describe("the strict test parser is not vacuous", () => {
   it.each([
     [

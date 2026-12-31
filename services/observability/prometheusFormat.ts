@@ -4,7 +4,9 @@ import {
   LABEL_VALUE,
   MAX_OUTPUT_BYTES,
   MAX_SERIES,
+  METRICS_SNAPSHOT_SCHEMA,
   METRIC_NAME,
+  exposedNames,
   type MetricFamilySnapshot,
   type MetricsSnapshot,
 } from "./metricsRegistry"
@@ -21,7 +23,12 @@ import {
  */
 
 export type RenderFailure =
-  "OUTPUT_TOO_LARGE" | "TOO_MANY_SERIES" | "INVALID_SNAPSHOT" | "INTERNAL"
+  | "OUTPUT_TOO_LARGE"
+  | "TOO_MANY_SERIES"
+  | "INVALID_SNAPSHOT"
+  /** Only from the trusted renderer: a family, label or label value that is not in the fixed catalogue. */
+  | "UNREGISTERED"
+  | "INTERNAL"
 
 export type RenderResult =
   | {
@@ -77,7 +84,11 @@ function renderFamilies(
     lines.push(line)
   }
 
-  if (snapshot === null || typeof snapshot !== "object")
+  if (
+    snapshot === null ||
+    typeof snapshot !== "object" ||
+    snapshot.schema !== METRICS_SNAPSHOT_SCHEMA
+  )
     throw new RenderStop("INVALID_SNAPSHOT")
   const families: readonly MetricFamilySnapshot[] = snapshot.families
   if (!Array.isArray(families)) throw new RenderStop("INVALID_SNAPSHOT")
@@ -88,12 +99,15 @@ function renderFamilies(
     const { name, type, help } = family
     if (typeof name !== "string" || !METRIC_NAME.test(name))
       throw new RenderStop("INVALID_SNAPSHOT")
-    if (names.has(name)) throw new RenderStop("INVALID_SNAPSHOT")
-    names.add(name)
     if (typeof help !== "string" || !HELP_TEXT.test(help))
       throw new RenderStop("INVALID_SNAPSHOT")
     if (type !== "counter" && type !== "gauge" && type !== "histogram")
       throw new RenderStop("INVALID_SNAPSHOT")
+    // a histogram also owns <name>_bucket/_sum/_count: no name may be on the wire twice
+    for (const exposed of exposedNames({ name, type })) {
+      if (names.has(exposed)) throw new RenderStop("INVALID_SNAPSHOT")
+      names.add(exposed)
+    }
     const labelNames = family.labelNames
     if (
       !Array.isArray(labelNames) ||

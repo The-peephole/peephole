@@ -111,6 +111,19 @@ interface NormalizedMetric {
   readonly combinations: readonly (readonly string[])[]
 }
 
+/**
+ * The names a family puts on the wire: its own name, or for a histogram its
+ * `_bucket`, `_sum` and `_count` series. Two families must never share one.
+ */
+export function exposedNames(family: {
+  readonly name: string
+  readonly type: MetricType
+}): readonly string[] {
+  return family.type === "histogram"
+    ? [`${family.name}_bucket`, `${family.name}_sum`, `${family.name}_count`]
+    : [family.name]
+}
+
 function fail(message: string): never {
   // Setup-time only: definitions are code constants, never request input.
   throw new Error(`METRICS_DEFINITION_${message}`)
@@ -150,11 +163,7 @@ function normalize(
     if (type === "counter" && !name.endsWith("_total")) fail("COUNTER_SUFFIX")
     if (type === "histogram" && /_(bucket|sum|count|total)$/.test(name))
       fail("HISTOGRAM_SUFFIX")
-    const names =
-      type === "histogram"
-        ? [`${name}_bucket`, `${name}_sum`, `${name}_count`]
-        : [name]
-    for (const exposedName of names) {
+    for (const exposedName of exposedNames({ name, type })) {
       if (exposed.has(exposedName)) fail("DUPLICATE_NAME")
       exposed.add(exposedName)
     }
@@ -439,24 +448,43 @@ export function createMetricsRegistry(
   }
 }
 
-/** Joins snapshots of independent sources (for example the registry and an adapter). Family names must be distinct. */
-export function combineSnapshots(
-  ...parts: readonly MetricsSnapshot[]
-):
+/**
+ * Joins snapshots of independent sources (for example the registry and an
+ * adapter). Family names must be distinct **and** no name that appears in the
+ * final exposition may appear twice: a histogram `x` also puts `x_bucket`,
+ * `x_sum` and `x_count` on the wire, so a gauge called `x_sum` in another
+ * source collides with it. Never throws.
+ */
+export function combineSnapshots(...parts: readonly MetricsSnapshot[]):
   | { ok: true; snapshot: MetricsSnapshot }
-  | { ok: false; reason: "DUPLICATE_FAMILY" } {
-  const seen = new Set<string>()
-  const families: MetricFamilySnapshot[] = []
-  for (const part of parts) {
-    for (const family of part.families) {
-      if (seen.has(family.name))
-        return { ok: false, reason: "DUPLICATE_FAMILY" }
-      seen.add(family.name)
-      families.push(family)
+  | {
+      ok: false
+      reason: "DUPLICATE_FAMILY" | "NAME_COLLISION" | "INVALID_SNAPSHOT"
+    } {
+  try {
+    const families = new Set<string>()
+    const exposed = new Set<string>()
+    const joined: MetricFamilySnapshot[] = []
+    for (const part of parts) {
+      for (const family of part.families) {
+        if (families.has(family.name))
+          return { ok: false, reason: "DUPLICATE_FAMILY" }
+        families.add(family.name)
+        for (const name of exposedNames(family)) {
+          if (exposed.has(name)) return { ok: false, reason: "NAME_COLLISION" }
+          exposed.add(name)
+        }
+        joined.push(family)
+      }
     }
-  }
-  return {
-    ok: true,
-    snapshot: deepFreeze({ schema: METRICS_SNAPSHOT_SCHEMA, families }),
+    return {
+      ok: true,
+      snapshot: deepFreeze({
+        schema: METRICS_SNAPSHOT_SCHEMA,
+        families: joined,
+      }),
+    }
+  } catch {
+    return { ok: false, reason: "INVALID_SNAPSHOT" }
   }
 }

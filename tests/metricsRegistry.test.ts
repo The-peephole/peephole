@@ -6,6 +6,7 @@ import {
   combineSnapshots,
   computeSeriesCount,
   createMetricsRegistry,
+  exposedNames,
   type MetricDefinition,
   type MetricsSnapshot,
 } from "../services/observability/metricsRegistry"
@@ -528,16 +529,79 @@ describe("snapshots", () => {
 })
 
 describe("combineSnapshots", () => {
-  it("joins distinct families and refuses a duplicate", () => {
-    const one = make().snapshot()
+  const one = () => make().snapshot()
+  const histogramOnly = (name: string) =>
+    createMetricsRegistry([
+      { name, type: "histogram", help: "H.", buckets: [1] },
+    ]).snapshot()
+  const gaugeOnly = (name: string) => {
+    const registry = createMetricsRegistry([
+      { name, type: "gauge", help: "G." },
+    ])
+    registry.set(name, undefined, 1)
+    return registry.snapshot()
+  }
+
+  it("joins distinct families", () => {
     const other = createMetricsRegistry([
       { name: "peephole_t_other_total", type: "counter", help: "Other." },
     ]).snapshot()
-    const joined = combineSnapshots(one, other)
+    const joined = combineSnapshots(one(), other)
     expect(joined.ok && joined.snapshot.families.length).toBe(DEFS.length + 1)
-    expect(combineSnapshots(one, one)).toEqual({
+    expect(joined.ok && Object.isFrozen(joined.snapshot)).toBe(true)
+  })
+  it("refuses the same family name from two sources", () => {
+    const snapshot = one()
+    expect(combineSnapshots(snapshot, snapshot)).toEqual({
       ok: false,
       reason: "DUPLICATE_FAMILY",
+    })
+  })
+  it("lists every name a family puts on the wire", () => {
+    expect(exposedNames({ name: "peephole_x_total", type: "counter" })).toEqual(
+      ["peephole_x_total"],
+    )
+    expect(exposedNames({ name: "peephole_x", type: "gauge" })).toEqual([
+      "peephole_x",
+    ])
+    expect(exposedNames({ name: "peephole_x", type: "histogram" })).toEqual([
+      "peephole_x_bucket",
+      "peephole_x_sum",
+      "peephole_x_count",
+    ])
+  })
+  it.each(["_sum", "_count", "_bucket"])(
+    "refuses a histogram and a gauge from two sources whose names meet at %s, in both orders",
+    (suffix) => {
+      const histogram = histogramOnly("peephole_latency")
+      const gauge = gaugeOnly(`peephole_latency${suffix}`)
+      const expected = { ok: false, reason: "NAME_COLLISION" }
+      expect(combineSnapshots(histogram, gauge)).toEqual(expected)
+      expect(combineSnapshots(gauge, histogram)).toEqual(expected)
+    },
+  )
+  it("refuses two histograms whose derived names overlap (x and x_sum are not both histograms, but x_sum_count would collide with x_sum's _count)", () => {
+    const outer = histogramOnly("peephole_a")
+    const inner = gaugeOnly("peephole_a_count")
+    expect(combineSnapshots(outer, inner).ok).toBe(false)
+  })
+  it("accepts names that merely share a prefix", () => {
+    const a = histogramOnly("peephole_latency")
+    const b = gaugeOnly("peephole_latency_seconds")
+    const c = gaugeOnly("peephole_latencysum")
+    expect(combineSnapshots(a, b, c).ok).toBe(true)
+  })
+  it("never throws on a hostile part and reports it as invalid", () => {
+    const hostile = {
+      schema: METRICS_SNAPSHOT_SCHEMA,
+      get families(): unknown {
+        throw new Error("boom")
+      },
+    } as unknown as MetricsSnapshot
+    expect(() => combineSnapshots(one(), hostile)).not.toThrow()
+    expect(combineSnapshots(one(), hostile)).toEqual({
+      ok: false,
+      reason: "INVALID_SNAPSHOT",
     })
   })
 })
