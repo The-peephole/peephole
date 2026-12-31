@@ -698,3 +698,41 @@ Order that worked at `main` `05d4447` (M11 7/7, M12 13/13, combined 1/1):
    and credential file by exact path.
 
 If a step fails or leaves residue, stop: preserve the evidence, do not retry or force-delete.
+
+## Real production server readiness R0-R3 (`tests/realServerReadiness.test.ts`)
+
+Opt-in harness for `/healthz` and `/readyz` of the unmodified `services/production/server.ts`, using the same
+identity-verified child helpers as the B2 crash test (which it does not modify). **Not yet executed on a real
+host.** Verdict logic is in `tests/support/serverReadinessHarness.ts` and is covered by portable tests.
+
+| Scenario | Check |
+| --- | --- |
+| R0 | the server reaches its listening marker; `/healthz` is exactly `200 {"ok":true}` |
+| R1 | after warm-up, 30 s of `/readyz` all exactly `200 {"ready":true}`; one `ready` log line, no later transition |
+| R3 | on SIGTERM the `not ready (shutting down)` readiness line precedes `received SIGTERM`; every request **started after the harness saw that line** is a 503 `{"ready":false}` or a closed connection, never ready; exit code 0, no signal; no residue (entries beyond the idle baseline, containers, new mounts, netns, links, firewall rules). An HTTP 503 during the drain is recorded as OBSERVED/NOT_OBSERVED, never required, and the harness never closes a connection to avoid seeing a response |
+| R2 | a second server started with `PEEPHOLE_HOST_DISK_RESERVE_BYTES = free - hard - job/2` (child environment only; nothing is written to any disk) starts, then `/readyz` is exactly `503 {"ready":false}` and the log names only `disk`. Before and after, the arithmetic and the production allocator rule (`hasAdmissionHeadroom(0)` true, `hasAdmissionHeadroom(job)` false) must both hold and free space must not move by more than `job/4`, otherwise the result is INCONCLUSIVE |
+
+Gates (each exactly `1`, Linux): `PEEPHOLE_REAL_GVISOR_TESTS`, `PEEPHOLE_M12_REAL_GVISOR_TESTS`,
+`PEEPHOLE_B2_REAL_SERVER_CRASH` and `PEEPHOLE_B2_REAL_SERVER_READINESS`. Required: root, no production
+markers, the M12 test parent and rootfs, a dedicated empty loopback database named `peephole_b2_test*`
+(`PEEPHOLE_B2_TEST_DATABASE_URL`), and `runsc` on the test process `PATH` (its directory is added to the
+child's otherwise fixed `PATH`; runsc need not be installed system-wide). No GitHub fixture, preview or
+tenant database is used.
+
+**`net.ipv4.ip_forward=1` is needed from R0 on.** The production preflight refuses to start the server
+(and therefore to listen) otherwise. The operator sets it for the run and restores it afterwards; the test
+never changes it. If the server does not reach listening, R0 is INCONCLUSIVE with a fixed code
+(`SERVER_EXITED_BEFORE_LISTENING`, `SERVER_NOT_LISTENING`, `RUNSC_NOT_ON_PATH`, ...), not FAIL.
+
+R2 and R3 share one cleanup judgement: the server must be stopped with a re-verified identity (otherwise INCONCLUSIVE,
+nothing is signalled), exit with code 0 and no signal (otherwise FAIL), and leave no test-owned resource (entries beyond the idle
+baseline, containers, new mounts, netns, links, firewall rules). Any resource state that cannot be read, including an empty or
+malformed `runsc list` output, is unknown and never counts as zero; only a successful command with a valid JSON `[]` or `null`
+proves no containers (the same contract as the combined harness). R2 writes three evidence lines, `OBSERVATION`, `CLEANUP` and
+`FINAL`: a readiness failure or inconclusive observation is the final result as it is, and a later cleanup problem is recorded
+but never replaces it; only an observed PASS can be downgraded by cleanup.
+
+Evidence lines are `[b2-server-readiness-evidence] {...}` with fixed codes and counters only; no log line,
+path, size or secret is written. Not covered: worker-heartbeat staleness, a stuck maintenance tick and a hung
+check (they cannot be induced safely without a product hook), the held-lease drain window and the busy-lease
+soak (needs the GitHub fixture), database outage.
