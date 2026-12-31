@@ -9,6 +9,7 @@
  * is an idempotent replay), and records, per scenario, what the product logged, what /metrics says, what the
  * database says and what the host shows. Nothing is changed in the product; no disk is filled.
  */
+import { execFileSync } from "node:child_process"
 import { statfs } from "node:fs/promises"
 import { afterAll, describe, expect, it } from "vitest"
 
@@ -38,6 +39,7 @@ import { realServerCrashEnabled } from "./support/serverCrashHarness"
 const ENABLED =
   realServerCrashEnabled(process.env) && process.env.PEEPHOLE_P5_PILOT === "1"
 const RUN_TAG = String(Date.now())
+const NEWLINE = String.fromCharCode(10)
 const POLL_MS = 100
 const COLLECTOR_INTERVAL_MS = 15_000
 const SCENARIO_TIMEOUT_MS = 600_000
@@ -120,6 +122,54 @@ const PLAN: readonly { workers: number; scenarios: readonly Scenario[] }[] = [
   },
 ]
 
+/** Read-only diagnostics printed when a scenario ends with something left behind or a server does not start. */
+function diagnostics(
+  tag: string,
+  lines: readonly string[],
+  bundlesDir: string,
+  extra: Record<string, string | number | null> = {},
+): void {
+  const out = (text: string) =>
+    process.stdout.write(`[p5-pilot-diag] ${tag} ${text}${NEWLINE}`)
+  out(JSON.stringify(extra))
+  for (const line of lines.slice(-400)) out(`stdout ${line.slice(0, 400)}`)
+  const run = (label: string, command: string, args: string[]) => {
+    try {
+      const text = execFileSync(command, args, { timeout: 15_000 }).toString()
+      for (const line of text.split(NEWLINE).slice(0, 80))
+        out(`${label} ${line}`)
+    } catch (error) {
+      out(`${label} FAILED ${(error as Error).message.slice(0, 120)}`)
+    }
+  }
+  run("tree", "find", [
+    bundlesDir,
+    "-maxdepth",
+    "3",
+    "-printf",
+    "%y %m %TT %p\n",
+  ])
+  run("mounts", "findmnt", ["-rn", "-o", "TARGET,FSTYPE,SOURCE"])
+  run("loops", "losetup", ["-a"])
+  for (const marker of ["find"].flatMap(() => {
+    try {
+      return execFileSync("find", [
+        bundlesDir,
+        "-maxdepth",
+        "2",
+        "-name",
+        ".peephole-sandbox.json",
+      ])
+        .toString()
+        .split(NEWLINE)
+        .filter(Boolean)
+    } catch {
+      return []
+    }
+  }))
+    run("marker", "cat", [marker])
+}
+
 describe.skipIf(!ENABLED)(
   "P5 Singleflight baseline pilot (Linux opt-in)",
   () => {
@@ -164,6 +214,15 @@ describe.skipIf(!ENABLED)(
               `W${String(stage.workers)}`,
               "SERVER_STARTED",
               "INCONCLUSIVE",
+            )
+            diagnostics(
+              `W${String(stage.workers)}-start`,
+              started?.server.stdoutLines ?? [],
+              r.roots.bundlesDir,
+              {
+                exitCode: started?.server.child.exitCode ?? null,
+                signal: started?.server.child.signalCode ?? null,
+              },
             )
             throw new Error("PILOT_SERVER_NOT_STARTED")
           }
@@ -392,6 +451,27 @@ describe.skipIf(!ENABLED)(
               httpReplay: 0,
             }
             process.stdout.write(`[p5-pilot-row] ${JSON.stringify(row)}\n`)
+            if (
+              truth === null ||
+              truth.bundles !== 0 ||
+              truth.retired !== 0 ||
+              truth.leases !== 0
+            )
+              diagnostics(
+                label,
+                server.stdoutLines.slice(logBefore),
+                r.roots.bundlesDir,
+                {
+                  cleanupOkDelta: delta("peephole_worker_cleanup_total", {
+                    outcome: "ok",
+                  }),
+                  cleanupFailedDelta: delta("peephole_worker_cleanup_total", {
+                    outcome: "failed",
+                  }),
+                  bundles: truth?.bundles ?? null,
+                  retired: truth?.retired ?? null,
+                },
+              )
             // reconciliation checks (a disagreement is a finding, not a pilot number)
             ev.add(
               label,
