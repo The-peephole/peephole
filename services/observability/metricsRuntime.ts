@@ -29,10 +29,12 @@ import type { WorkerMetrics } from "../preview-worker/workerMetrics"
  * | listener cannot bind (any error)  | metrics stay off, one fixed log line        |
  * | render fails or throws            | that scrape gets 500; nothing else changes  |
  * | worker snapshot is garbage        | affected families are unknown, still 200    |
- * | listener error while running      | one fixed log line; the product continues  |
+ * | listener error while running      | one fixed log line (once); the listener is neither closed nor restarted; the product continues |
  * | shutdown                          | the listener is closed, bounded, never throws |
  *
- * `start()` and `stop()` never throw and never reject. The scrape path reads
+ * `start()` and `stop()` never throw and never reject. `start()` is bounded
+ * (`startTimeoutMs`); a `stop()` during a pending start, or a listen callback
+ * that arrives after stop or timeout, leaves no listener behind. The scrape path reads
  * memory only: no database, no file system, no network.
  */
 
@@ -48,7 +50,8 @@ export interface MetricsRuntimeOptions {
   /** Ports of the other listeners (API, artifact host, TLS ask). */
   readonly otherPorts: readonly number[]
   readonly workerMetrics: Pick<WorkerMetrics, "snapshot">
-  readonly version: unknown
+  /** Called only when metrics are enabled and configured: a disabled runtime reads nothing. */
+  readonly version: () => unknown
   /** Receives fixed lines only (never an environment value, a path or an error message). */
   readonly log: (line: string) => void
   readonly serverOptions?: Partial<
@@ -81,7 +84,7 @@ export function composeMetricsRuntime(
       return INERT
     }
 
-    const version = safeVersionLabel(options.version)
+    const version = safeVersionLabel(options.version())
     const own = selfMetricDefinitions(version)
     const registry = createMetricsRegistry(own)
     registry.set("peephole_build_info", { version }, 1)

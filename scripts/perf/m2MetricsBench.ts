@@ -290,7 +290,7 @@ async function startRuntime(metrics: ReturnType<typeof createWorkerMetrics>) {
     } as NodeJS.ProcessEnv,
     otherPorts: [],
     workerMetrics: metrics,
-    version: "0.3.1",
+    version: () => "0.3.1",
     log: () => undefined,
   })
   await runtime.start()

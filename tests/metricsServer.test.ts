@@ -578,3 +578,88 @@ describe("start, stop and errors", () => {
     expect(errors).toEqual(["EMFILE", "UNKNOWN"])
   })
 })
+
+describe("start is bounded and races with stop leave no listener", () => {
+  /** A real server whose listen() is held back until the test releases it. */
+  function delayedFactory() {
+    const held: { release?: () => void } = {}
+    const factory = ((...args: Parameters<typeof createHttpServer>) => {
+      const real = createHttpServer(...args)
+      const realListen = real.listen.bind(real) as (...a: unknown[]) => Server
+      ;(real as unknown as { listen: (...a: unknown[]) => Server }).listen = (
+        ...a: unknown[]
+      ) => {
+        held.release = () => void realListen(...a)
+        return real
+      }
+      return real
+    }) as typeof createHttpServer
+    return { factory, held }
+  }
+  const portFree = (port: number) =>
+    new Promise<boolean>((resolve) => {
+      const probe = net.createServer()
+      probe.once("error", () => resolve(false))
+      probe.listen(port, "127.0.0.1", () => probe.close(() => resolve(true)))
+    })
+  const freePort = async () => {
+    const probe = net.createServer()
+    await new Promise<void>((resolve) => probe.listen(0, "127.0.0.1", resolve))
+    const port = (probe.address() as net.AddressInfo).port
+    await new Promise<void>((resolve) => probe.close(() => resolve()))
+    return port
+  }
+
+  it("rejects with START_TIMEOUT when the listener is not up in time, and a late listen closes itself", async () => {
+    const { factory, held } = delayedFactory()
+    const port = await freePort()
+    const server = createMetricsServer({
+      port,
+      render: () => ok(),
+      createServer: factory,
+      limits: { startTimeoutMs: 80 },
+    })
+    started.push(server)
+    const begun = Date.now()
+    await expect(server.start()).rejects.toMatchObject({
+      code: "START_TIMEOUT",
+    })
+    expect(Date.now() - begun).toBeLessThan(1500)
+    held.release?.()
+    await new Promise((resolve) => setTimeout(resolve, 150))
+    expect(server.listening).toBe(false)
+    expect(await portFree(port)).toBe(true)
+  })
+  it("stop() during a pending start ends the start and no listener appears afterwards", async () => {
+    const { factory, held } = delayedFactory()
+    const port = await freePort()
+    const server = createMetricsServer({
+      port,
+      render: () => ok(),
+      createServer: factory,
+    })
+    started.push(server)
+    const pending = server.start()
+    const outcome = pending.then(
+      () => "resolved",
+      (error: MetricsListenError) => error.code,
+    )
+    await server.stop()
+    expect(await outcome).toBe("STOPPED")
+    held.release?.()
+    await new Promise((resolve) => setTimeout(resolve, 150))
+    expect(server.listening).toBe(false)
+    expect(await portFree(port)).toBe(true)
+    await expect(server.start()).rejects.toMatchObject({
+      code: "ALREADY_STARTED",
+    })
+  })
+  it("a normal start is not affected by the start timer and leaves no timer behind", async () => {
+    const { server, port } = await boot({ limits: { startTimeoutMs: 60_000 } })
+    expect(
+      (await fetch(`http://127.0.0.1:${String(port)}/metrics`)).status,
+    ).toBe(200)
+    await server.stop()
+    expect(server.listening).toBe(false)
+  })
+})

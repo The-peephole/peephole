@@ -464,10 +464,12 @@ async function main(): Promise<void> {
       productionConfig.artifactTlsAskPort,
     ],
     workerMetrics: workerObservability.metrics,
-    version: readPackageVersion(),
+    version: readPackageVersion,
     log: (line) => console.log(line),
   })
-  await metrics.start()
+  // not awaited: start() is bounded, never rejects, and a shutdown during it
+  // is handled by metrics.stop(); the server's own start-up never waits for it
+  void metrics.start()
 
   let shuttingDown = false
   const shutdown = async (signal: string): Promise<void> => {

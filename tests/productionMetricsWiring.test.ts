@@ -37,7 +37,7 @@ describe("production wiring of the metrics endpoint (server.ts)", () => {
       "await routing.tlsAskServer.listen()",
       "await startNodePreviewApi",
       "const metrics = composeMetricsRuntime(",
-      "await metrics.start()",
+      "void metrics.start()",
       "const shutdown = async",
       "workerObservability.logSnapshot()",
       "await metrics.stop()",
@@ -54,18 +54,18 @@ describe("production wiring of the metrics endpoint (server.ts)", () => {
     const source = await read("services/production/server.ts")
     const call = source.slice(
       source.indexOf("composeMetricsRuntime({"),
-      source.indexOf("await metrics.start()"),
+      source.indexOf("void metrics.start()"),
     )
     expect(call).toContain("apiConfig.port")
     expect(call).toContain("productionConfig.artifactPort")
     expect(call).toContain("productionConfig.artifactTlsAskPort")
     expect(call).toContain("workerMetrics: workerObservability.metrics")
-    expect(call).toContain("version: readPackageVersion()")
+    expect(call).toContain("version: readPackageVersion,")
     expect(call).toContain("env: process.env")
   })
   it("does not wrap start or stop in anything that could change the server's outcome", async () => {
     const source = await read("services/production/server.ts")
-    expect(source).toMatch(/\n\s+await metrics\.start\(\)\n/)
+    expect(source).toMatch(/\n\s+void metrics\.start\(\)\n/)
     expect(source).toMatch(/\n\s+await metrics\.stop\(\)\n/)
     // the only product-visible effect of metrics is these two awaits: no early return or exit depends on them
     const shutdown = source.slice(

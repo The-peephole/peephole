@@ -37,6 +37,8 @@ export interface MetricsServerLimits {
   requestTimeoutMs: number
   responseTimeoutMs: number
   closeTimeoutMs: number
+  /** Upper bound for start(): a listener that is not up by then is abandoned. */
+  startTimeoutMs: number
   /** How often Node checks header/request timeouts (its default is 30 s). */
   checkIntervalMs: number
   maxHeaderBytes: number
@@ -50,6 +52,7 @@ export const DEFAULT_METRICS_LIMITS: Readonly<MetricsServerLimits> =
     requestTimeoutMs: 5_000,
     responseTimeoutMs: 5_000,
     closeTimeoutMs: 2_000,
+    startTimeoutMs: 3_000,
     checkIntervalMs: 1_000,
     maxHeaderBytes: 4_096,
     maxBodyBytes: MAX_OUTPUT_BYTES,
@@ -109,6 +112,8 @@ export function createMetricsServer(
   let busy = false
   let startedOnce = false
   let stopped = false
+  let abandoned = false
+  let pendingStartReject: ((code: string) => void) | undefined
 
   const guarded = (action: () => void): void => {
     try {
@@ -251,13 +256,52 @@ export function createMetricsServer(
         return Promise.reject(new MetricsListenError("ALREADY_STARTED"))
       startedOnce = true
       return new Promise((resolve, reject) => {
-        const failed = (error: unknown): void => {
-          reject(new MetricsListenError(safeErrorCode(error)))
+        let settled = false
+        const settle = (action: () => void): void => {
+          if (settled) return
+          settled = true
+          clearTimeout(startTimer)
+          pendingStartReject = undefined
+          action()
         }
+        const failed = (error: unknown): void => {
+          settle(() => reject(new MetricsListenError(safeErrorCode(error))))
+        }
+        // a start that is abandoned (timeout) or overtaken by stop() must not
+        // leave a listener behind if the listen callback arrives later
+        const closeIfLate = (): void => {
+          try {
+            if (server.listening) {
+              server.close()
+              server.closeAllConnections()
+            }
+          } catch {
+            // nothing else to do
+          }
+        }
+        pendingStartReject = (code) => {
+          settle(() => reject(new MetricsListenError(code)))
+          closeIfLate()
+        }
+        const startTimer = setTimeout(() => {
+          abandoned = true
+          settle(() => reject(new MetricsListenError("START_TIMEOUT")))
+          closeIfLate()
+        }, limits.startTimeoutMs)
+        startTimer.unref()
         server.once("error", failed)
         try {
           server.listen({ host: METRICS_BIND_HOST, port: options.port }, () => {
             server.off("error", failed)
+            if (stopped || abandoned) {
+              closeIfLate()
+              settle(() =>
+                reject(
+                  new MetricsListenError(stopped ? "STOPPED" : "START_TIMEOUT"),
+                ),
+              )
+              return
+            }
             server.on("error", (error) => {
               guarded(() => options.onError?.(safeErrorCode(error)))
             })
@@ -265,7 +309,7 @@ export function createMetricsServer(
             boundPort = address?.port ?? options.port
             // never the reason the process stays alive
             server.unref()
-            resolve({ port: boundPort })
+            settle(() => resolve({ port: boundPort }))
           })
         } catch (error) {
           server.off("error", failed)
@@ -275,6 +319,8 @@ export function createMetricsServer(
     },
     stop() {
       stopped = true
+      // a start that is still pending ends now; a late listen callback closes itself
+      pendingStartReject?.("STOPPED")
       return new Promise<void>((resolve) => {
         let done = false
         let timer: ReturnType<typeof setTimeout> | undefined

@@ -59,7 +59,7 @@ function compose(
     env,
     otherPorts: [8787, 8788, 8790],
     workerMetrics,
-    version: "0.3.1",
+    version: () => "0.3.1",
     log: (line) => lines.push(line),
     ...overrides,
   })
@@ -245,7 +245,7 @@ describe("the exposition", () => {
   it("exposes an invalid version as unknown, never as free text", async () => {
     for (const version of ["1.0/evil", "x".repeat(60), undefined, 5, "a b"]) {
       const port = await freeLoopbackPort()
-      const { runtime } = compose(envOn(port), { version })
+      const { runtime } = compose(envOn(port), { version: () => version })
       await runtime.start()
       const body = (await scrape(port)).text
       expect(body).toContain('peephole_build_info{version="unknown"} 1\n')
@@ -445,5 +445,92 @@ describe("shutdown reclaims the listener", () => {
     expect(lines[lines.length - 1]).toBe(
       "[peephole] metrics listener not started (code=ALREADY_STARTED)",
     )
+  })
+})
+
+describe("a disabled runtime reads nothing", () => {
+  it.each([
+    ["unset", {}],
+    ["off", { PEEPHOLE_METRICS: "0", PEEPHOLE_METRICS_PORT: "9100" }],
+    ["bad flag", { PEEPHOLE_METRICS: "yes", PEEPHOLE_METRICS_PORT: "9100" }],
+    ["missing port", { PEEPHOLE_METRICS: "1" }],
+    ["invalid port", { PEEPHOLE_METRICS: "1", PEEPHOLE_METRICS_PORT: "22" }],
+    ["port conflict", { PEEPHOLE_METRICS: "1", PEEPHOLE_METRICS_PORT: "8787" }],
+  ])("%s: the version provider is never called", async (_label, env) => {
+    const version = vi.fn(() => "0.3.1")
+    const { runtime } = compose(env as NodeJS.ProcessEnv, { version })
+    await runtime.start()
+    await runtime.stop()
+    expect(version).not.toHaveBeenCalled()
+  })
+  it("a throwing version provider keeps metrics off with a fixed line", async () => {
+    const port = await freeLoopbackPort()
+    const { runtime, lines } = compose(envOn(port), {
+      version: () => {
+        throw new Error("/secret/path")
+      },
+    })
+    await runtime.start()
+    expect(runtime.enabled).toBe(false)
+    expect(lines).toEqual(["[peephole] metrics disabled (reason=INTERNAL)"])
+  })
+  it("an enabled runtime asks for the version exactly once, at composition", async () => {
+    const port = await freeLoopbackPort()
+    const version = vi.fn(() => "0.3.1")
+    const { runtime } = compose(envOn(port), { version })
+    await runtime.start()
+    await scrape(port)
+    await scrape(port)
+    expect(version).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe("start and stop race without blocking the product", () => {
+  function delayed() {
+    const held: { release?: () => void } = {}
+    const factory = ((...args: Parameters<typeof createHttpServer>) => {
+      const real = createHttpServer(...args)
+      const realListen = real.listen.bind(real) as (...a: unknown[]) => Server
+      ;(real as unknown as { listen: (...a: unknown[]) => Server }).listen = (
+        ...a: unknown[]
+      ) => {
+        held.release = () => void realListen(...a)
+        return real
+      }
+      return real
+    }) as typeof createHttpServer
+    return { factory, held }
+  }
+  it("a start that never completes resolves after the bound with a fixed line, never throws", async () => {
+    const { factory } = delayed()
+    const port = await freeLoopbackPort()
+    const { runtime, lines } = compose(envOn(port), {
+      serverOptions: { createServer: factory, limits: { startTimeoutMs: 80 } },
+    })
+    await expect(runtime.start()).resolves.toBeUndefined()
+    expect(runtime.listening).toBe(false)
+    expect(lines).toEqual([
+      "[peephole] metrics listener not started (code=START_TIMEOUT)",
+    ])
+    await expect(runtime.stop()).resolves.toBeUndefined()
+  })
+  it("stop() during a pending start returns at once, and the late listen callback opens nothing", async () => {
+    const { factory, held } = delayed()
+    const port = await freeLoopbackPort()
+    const { runtime, lines } = compose(envOn(port), {
+      serverOptions: { createServer: factory },
+    })
+    const starting = runtime.start()
+    const begun = Date.now()
+    await runtime.stop()
+    await starting
+    expect(Date.now() - begun).toBeLessThan(1000)
+    held.release?.()
+    await new Promise((resolve) => setTimeout(resolve, 150))
+    expect(runtime.listening).toBe(false)
+    expect(await refused(port)).toBe("ECONNREFUSED")
+    expect(lines).toEqual([
+      "[peephole] metrics listener not started (code=STOPPED)",
+    ])
   })
 })
