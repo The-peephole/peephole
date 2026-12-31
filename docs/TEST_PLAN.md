@@ -855,6 +855,39 @@ See docs/TEMPORARY_DATABASES.md section 19 for the full record and
 docs/PRODUCTION_SMOKE.md for the smoke summary. D-033 is Accepted as of
 2026-10-07.
 
+### Real-host regression record and host requirements (P4A/P4C, 2026-12-31)
+
+Run at `main` `05d4447` (static runs at `61296d6`) on a dedicated WSL2 host, one suite at a time,
+with before/after host snapshots; evidence is kept outside the repository.
+
+| Suite | Result |
+| --- | --- |
+| `npm test` (Linux) | 3535 passed, 0 failed |
+| `test:postgres` | 45/45 |
+| `realGvisorSandbox` / `realGvisorGoldenPath` | 15/15, 1/1 |
+| M11 `realTemporaryDatabaseRuntime` | 7/7 |
+| M12 `realUserEnvironmentRuntime` | 13/13 (E1-E5, G1-G6, H2/H3) |
+| Combined `realCombinedEnvironmentRuntime` | 1/1, 10 stages PASS (`query` is a harness stage result, not a stored SQL/HTTP receipt) |
+
+Host requirements learned or confirmed by these runs (the suites' gates are unchanged):
+
+- **M11 creates a production-marker path.** The M11 suite makes its credential parent under
+  `/run/peephole`. The M12 and combined harnesses refuse that path. After M11, remove it only if
+  it is provably empty (no files, no mounts), by exact path; never remove a non-empty tree.
+- **PostgreSQL `pg_hba.conf` differs per phase.** M11 connects over TCP from the host to
+  `192.168.253.1:5433` as the provisioning role, so the cluster needs
+  `host all <provisioner> 192.168.253.1/32 scram-sha-256` in addition to the sandbox rule.
+  The combined harness requires **exactly three** active rules in order (`local all postgres peer`,
+  `local all m12_combined_provisioner scram-sha-256`, `host all all 10.200.0.0/16 scram-sha-256`).
+  Remove the extra rule and `pg_ctl reload` (no restart) before the combined run.
+- `net.ipv4.ip_forward=1` is an M12/M11/combined precondition: set it temporarily and restore it.
+- Do not set `PEEPHOLE_GVISOR_BASE_ROOTFS` for the M12 and combined suites; M11 needs it (test-specific rootfs).
+- Structural leftovers that are not failures: empty `/run/netns` tmpfs mount, empty iptables tables,
+  the kernel's `dummy0` link, one runsc `null-netns` mount per default state root (F-4).
+
+Not covered by these runs: `/readyz` against the real production server, disk pressure, the production
+kernel (F-2), failure-injected reapers, load.
+
 ### Production-host safety for privileged real-gVisor suites
 
 Privileged real-gVisor tests that create or reconcile Peephole host resources
