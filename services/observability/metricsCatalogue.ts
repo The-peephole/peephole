@@ -113,3 +113,46 @@ export const WORKER_METRIC_DEFINITIONS: readonly MetricDefinition[] =
       buckets: WORKER_DURATION_BUCKETS_SECONDS,
     },
   ])
+
+/** The only characters a label value may contain (same rule as the registry). */
+const VERSION_LABEL = /^[A-Za-z0-9_.:+-]{1,40}$/
+
+/** A version that cannot be a label value is exposed as `unknown`, never as free text. */
+export function safeVersionLabel(version: unknown): string {
+  return typeof version === "string" && VERSION_LABEL.test(version)
+    ? version
+    : "unknown"
+}
+
+/**
+ * M2: the metrics module's own series. `version` is the single value the
+ * `version` label may ever take in this process (already made safe by
+ * `safeVersionLabel`).
+ */
+export function selfMetricDefinitions(
+  version: string,
+): readonly MetricDefinition[] {
+  return Object.freeze([
+    {
+      name: "peephole_metrics_scrapes_total",
+      type: "counter",
+      help: "Scrapes of the metrics endpoint answered with an exposition.",
+    },
+    {
+      name: "peephole_metrics_scrape_errors_total",
+      type: "counter",
+      help: "Scrapes answered with an error (busy or render failure).",
+    },
+    {
+      name: "peephole_metrics_render_rejected_total",
+      type: "counter",
+      help: "Renders refused by the output boundary.",
+    },
+    {
+      name: "peephole_build_info",
+      type: "gauge",
+      help: "Constant 1 labelled with the package version.",
+      labels: [{ name: "version", values: [safeVersionLabel(version)] }],
+    },
+  ])
+}

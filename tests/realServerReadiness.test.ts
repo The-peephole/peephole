@@ -28,6 +28,7 @@
  */
 import { execFile, execFileSync } from "node:child_process"
 import { mkdir, readFile, readdir, statfs } from "node:fs/promises"
+import net from "node:net"
 import path from "node:path"
 import { afterAll, describe, expect, it } from "vitest"
 
@@ -66,6 +67,24 @@ import {
   type ServerRoots,
   type UnverifiedChild,
 } from "./support/serverCrashHarness"
+import {
+  classifyApiPortNoExposition,
+  classifyBinding,
+  classifyCounterProgress,
+  classifyNoListener,
+  classifyOtherInterfaces,
+  classifyRefused,
+  classifyStatus,
+  connectOutcome,
+  formatObservation,
+  inspectExposition,
+  metricsLogLines,
+  otherHostAddresses,
+  parseListeners,
+  rawGet,
+  readMetricsMode,
+  type Observation,
+} from "./support/metricsObservation"
 import {
   childPathWith,
   classifyDiskCondition,
@@ -326,6 +345,22 @@ describe.skipIf(!realServerReadinessEnabled(process.env))(
           artifact: await freeLoopbackPort(),
           tlsAsk: await freeLoopbackPort(),
         }
+        // Optional M2 observations (PEEPHOLE_B2_METRICS_MODE=off|on). They never
+        // decide an R0-R3 verdict; each is its own evidence line.
+        const metricsMode = readMetricsMode(process.env)
+        const metricsPort = await freeLoopbackPort()
+        const metricsEnv: Record<string, string> =
+          metricsMode === "on"
+            ? {
+                PEEPHOLE_METRICS: "1",
+                PEEPHOLE_METRICS_PORT: String(metricsPort),
+              }
+            : {}
+        const packageVersion = (
+          JSON.parse(await readFile("package.json", "utf8")) as {
+            version: string
+          }
+        ).version
         const secrets = syntheticServerSecrets()
         const nonces: string[] = []
         const forbidden = [
@@ -371,6 +406,143 @@ describe.skipIf(!realServerReadinessEnabled(process.env))(
             if (!done.has(rest))
               emit(rest, "NOT_RUN", "PREVIOUS_SCENARIO_NOT_PASS")
           throw new ReadinessStop(scenario, result)
+        }
+
+        const observe = async (
+          check: string,
+          read: () => Promise<Observation>,
+        ): Promise<Observation | null> => {
+          if (metricsMode === null) return null
+          let observation: Observation
+          try {
+            observation = await read()
+          } catch {
+            observation = { verdict: "INCONCLUSIVE", code: "OBSERVATION_ERROR" }
+          }
+          process.stdout.write(
+            `${formatObservation({ mode: metricsMode, check, sourceSha, observation })}\n`,
+          )
+          return observation
+        }
+        const listeners = async () => {
+          const [v4, v6] = await Promise.all([
+            readFile("/proc/net/tcp", "utf8"),
+            readFile("/proc/net/tcp6", "utf8").catch(() => ""),
+          ])
+          return [...parseListeners(v4, 4), ...parseListeners(v6, 6)]
+        }
+        const scrapeSeries = async (
+          check: string,
+          count: number,
+        ): Promise<void> => {
+          const values: Array<number | null> = []
+          for (let i = 0; i < count; i += 1) {
+            const response = await rawGet(metricsPort)
+            const inspected = inspectExposition(response, {
+              version: packageVersion,
+              forbidden: [...forbidden, ...nonces, roots.bundlesDir],
+            })
+            values.push(inspected.facts?.scrapes ?? null)
+            if (i === 0)
+              await observe(
+                `${check}_EXPOSITION`,
+                async () => inspected.observation,
+              )
+            await sleep(200)
+          }
+          await observe(`${check}_COUNTER`, async () =>
+            classifyCounterProgress(values),
+          )
+        }
+        const observeOffIdle = async (server: OwnedServer): Promise<void> => {
+          await observe("OFF_PORT_REFUSED", async () =>
+            classifyRefused(
+              await connectOutcome("127.0.0.1", metricsPort),
+              "OFF_PORT_REFUSED",
+            ),
+          )
+          await observe("OFF_NO_LISTENER", async () =>
+            classifyNoListener(
+              await listeners(),
+              metricsPort,
+              "OFF_NO_LISTENER",
+            ),
+          )
+          await observe("OFF_NO_METRICS_LOG", async () =>
+            metricsLogLines(server.stdoutLines).length === 0
+              ? { verdict: "PASS", code: "OFF_NO_METRICS_LOG" }
+              : { verdict: "FAIL", code: "OFF_METRICS_LOG_PRESENT" },
+          )
+        }
+        const observeOnIdle = async (server: OwnedServer): Promise<void> => {
+          await observe("ON_LOG_LISTENING", async () => {
+            const expected = `[peephole] metrics listening on http://127.0.0.1:${String(metricsPort)}/metrics (loopback only)`
+            const lines = metricsLogLines(server.stdoutLines)
+            return lines.length === 1 && lines[0] === expected
+              ? { verdict: "PASS", code: "ON_LOG_LISTENING" }
+              : { verdict: "FAIL", code: "ON_LOG_UNEXPECTED" }
+          })
+          await observe("ON_BINDING", async () =>
+            classifyBinding(await listeners(), metricsPort),
+          )
+          await observe("ON_OTHER_INTERFACES", async () =>
+            classifyOtherInterfaces(
+              await Promise.all(
+                otherHostAddresses().map((host) =>
+                  connectOutcome(host, metricsPort),
+                ),
+              ),
+            ),
+          )
+          await observe("ON_WRONG_HOST", async () =>
+            classifyStatus(
+              await rawGet(metricsPort, { host: "example.invalid" }),
+              421,
+              "ON_WRONG_HOST_421",
+            ),
+          )
+          await observe("ON_API_HOST_HEADER", async () =>
+            classifyStatus(
+              await rawGet(metricsPort, {
+                host: `127.0.0.1:${String(ports.api)}`,
+              }),
+              421,
+              "ON_API_HOST_HEADER_421",
+            ),
+          )
+          await observe("ON_LOCALHOST_HOST", async () =>
+            classifyStatus(
+              await rawGet(metricsPort, {
+                host: `localhost:${String(metricsPort)}`,
+              }),
+              200,
+              "ON_LOCALHOST_HOST_200",
+            ),
+          )
+          await observe("ON_POST_REFUSED", async () =>
+            classifyStatus(
+              await rawGet(metricsPort, { method: "POST" }),
+              405,
+              "ON_POST_405",
+            ),
+          )
+          await observe("ON_API_PORT_NO_METRICS", async () =>
+            classifyApiPortNoExposition(
+              await rawGet(ports.api, { path: "/metrics" }),
+              await rawGet(ports.api, { path: "/v1/not-a-registered-route" }),
+            ),
+          )
+          await scrapeSeries("ON_IDLE", 4)
+        }
+        const observePortReclaimed = async (check: string): Promise<void> => {
+          await observe(check, async () => {
+            const refused = classifyRefused(
+              await connectOutcome("127.0.0.1", metricsPort),
+              check,
+            )
+            if (refused.verdict !== "PASS") return refused
+            return classifyNoListener(await listeners(), metricsPort, check)
+          })
         }
 
         // The server's startup reaper and provisioner need runsc on PATH. It is
@@ -429,7 +601,7 @@ describe.skipIf(!realServerReadinessEnabled(process.env))(
         const probe = (endpoint: string) => probeEndpoint(ports.api, endpoint)
 
         // ------------------------------------------------------- R0: start + healthz
-        const serverA = await start()
+        const serverA = await start(metricsEnv)
         if (serverA === null)
           return conclude("R0", {
             verdict: "INCONCLUSIVE",
@@ -474,6 +646,8 @@ describe.skipIf(!realServerReadinessEnabled(process.env))(
           }),
           { warmupAttempts, soakSamples: soak.length },
         )
+        if (metricsMode === "off") await observeOffIdle(serverA)
+        if (metricsMode === "on") await observeOnIdle(serverA)
 
         // ------------------------------------------------- R3: SIGTERM, drain, exit
         const warm = await probe("/readyz")
@@ -520,6 +694,7 @@ describe.skipIf(!realServerReadinessEnabled(process.env))(
           httpDuringDrain: r3.httpDuringDrain,
           ...residue,
         })
+        await observePortReclaimed("AFTER_SIGTERM_R3_PORT_RECLAIMED")
 
         // ------------------------------- R2: not ready by disk headroom, no disk filled
         const freeBytes = async () => {
@@ -560,6 +735,7 @@ describe.skipIf(!realServerReadinessEnabled(process.env))(
 
         const serverB = await start({
           PEEPHOLE_HOST_DISK_RESERVE_BYTES: String(reserveBytes),
+          ...metricsEnv,
         })
         if (serverB === null)
           return conclude("R2", {
@@ -596,6 +772,28 @@ describe.skipIf(!realServerReadinessEnabled(process.env))(
         })
         // The readiness observation is final at this point; cleanup is judged
         // and recorded on its own and can never replace a failed observation.
+        if (metricsMode === "off")
+          await observe("R2_OFF_PORT_REFUSED", async () =>
+            classifyRefused(
+              await connectOutcome("127.0.0.1", metricsPort),
+              "R2_OFF_PORT_REFUSED",
+            ),
+          )
+        if (metricsMode === "on") {
+          await observe("R2_ON_BINDING", async () =>
+            classifyBinding(await listeners(), metricsPort),
+          )
+          await scrapeSeries("R2_ON", 3)
+          // the 503 contract holds while the endpoint is being scraped
+          await observe("R2_ON_READYZ_STILL_503", async () => {
+            const outcome = await probe("/readyz")
+            return outcome.kind === "http" &&
+              outcome.status === 503 &&
+              JSON.stringify(outcome.json) === '{"ready":false}'
+              ? { verdict: "PASS", code: "R2_ON_READYZ_STILL_503" }
+              : { verdict: "FAIL", code: "R2_ON_READYZ_CHANGED" }
+          })
+        }
         const stoppedB = await stopServer(serverB)
         const residueB = await auditResidue(idleEntriesB)
         const cleanup = classifyCleanup("R2", {
@@ -631,6 +829,98 @@ describe.skipIf(!realServerReadinessEnabled(process.env))(
           { samples: samples.length },
           "FINAL",
         )
+        await observePortReclaimed("AFTER_SIGTERM_R2_PORT_RECLAIMED")
+
+        // ----------------------- M2 failure injection (on only; one server at a time)
+        // Each starts after the previous one is stopped, so no two servers share
+        // the dedicated database or any test resource at the same time.
+        const inject = async (
+          name: string,
+          overrides: Record<string, string>,
+          expectedLine: string,
+          portCheck: () => Promise<Observation>,
+        ): Promise<void> => {
+          const server = await start(overrides)
+          if (server === null) {
+            await observe(name, async () => ({
+              verdict: "INCONCLUSIVE",
+              code: "SERVER_IDENTITY_UNVERIFIED",
+            }))
+            return
+          }
+          if ((await awaitListening(server)) !== "LISTENING") {
+            await observe(name, async () => ({
+              verdict: "FAIL",
+              code: "SERVER_DID_NOT_START",
+            }))
+            await stopServer(server)
+            return
+          }
+          const idle = await idleEntryCounts()
+          await observe(`${name}_HEALTHZ`, async () => {
+            const outcome = classifyR0(await probe("/healthz"))
+            return outcome.verdict === "PASS"
+              ? { verdict: "PASS", code: "HEALTHZ_UNCHANGED" }
+              : { verdict: "FAIL", code: "HEALTHZ_CHANGED" }
+          })
+          await observe(`${name}_LOG`, async () => {
+            const lines = metricsLogLines(server.stdoutLines)
+            return lines.length === 1 && lines[0] === expectedLine
+              ? { verdict: "PASS", code: "FIXED_LOG_LINE" }
+              : { verdict: "FAIL", code: "LOG_LINE_UNEXPECTED" }
+          })
+          await observe(`${name}_PORT`, portCheck)
+          const stopped = await stopServer(server)
+          const residueI = await auditResidue(idle)
+          await observe(`${name}_CLEANUP`, async () => {
+            const result = classifyCleanup("R2", {
+              stopVerified: stopped.verified,
+              exit: stopped.exit,
+              residue: residueI,
+            })
+            return {
+              verdict: result.verdict,
+              code: result.code.replace("R2_", "INJECTION_"),
+            }
+          })
+        }
+        if (metricsMode === "on") {
+          // a real port conflict: the harness holds the port on loopback
+          const holder = net.createServer()
+          await new Promise<void>((resolve, reject) => {
+            holder.once("error", reject)
+            holder.listen(0, "127.0.0.1", resolve)
+          })
+          const held = (holder.address() as net.AddressInfo).port
+          try {
+            await inject(
+              "INJECT_PORT_IN_USE",
+              { PEEPHOLE_METRICS: "1", PEEPHOLE_METRICS_PORT: String(held) },
+              "[peephole] metrics listener not started (code=EADDRINUSE)",
+              async () =>
+                classifyNoListener(
+                  (await listeners()).filter((l) => l.family === 4),
+                  metricsPort,
+                  "INJECT_PORT_IN_USE_NOT_OUR_PORT",
+                ),
+            )
+          } finally {
+            await new Promise<void>((resolve) => holder.close(() => resolve()))
+          }
+          await inject(
+            "INJECT_FLAG_INVALID",
+            {
+              PEEPHOLE_METRICS: "true",
+              PEEPHOLE_METRICS_PORT: String(metricsPort),
+            },
+            "[peephole] metrics disabled (reason=FLAG_INVALID)",
+            async () =>
+              classifyRefused(
+                await connectOutcome("127.0.0.1", metricsPort),
+                "INJECT_FLAG_INVALID_PORT_REFUSED",
+              ),
+          )
+        }
       },
       25 * 60_000,
     )
