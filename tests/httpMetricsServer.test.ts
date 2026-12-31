@@ -447,3 +447,114 @@ describe("exposition after real traffic", () => {
     }
   })
 })
+
+describe("clock failures never leak the gauge or invent a duration", () => {
+  /** A clock whose n-th reads follow a script: a number, or "throw" / "nan". */
+  const scripted = (...steps: Array<number | "throw" | "nan" | "inf">) => {
+    let index = 0
+    return () => {
+      const step = steps[Math.min(index, steps.length - 1)]
+      index += 1
+      if (step === "throw") throw new Error("clock broke")
+      if (step === "nan") return Number.NaN
+      if (step === "inf") return Number.POSITIVE_INFINITY
+      return step as number
+    }
+  }
+  const cases: Array<[string, ReturnType<typeof scripted>, boolean]> = [
+    ["start read throws", scripted("throw", 5), false],
+    ["end read throws", scripted(1, "throw"), false],
+    ["both reads throw", scripted("throw", "throw"), false],
+    ["start read is NaN", scripted("nan", 5), false],
+    ["end read is NaN", scripted(1, "nan"), false],
+    ["end read is Infinity", scripted(1, "inf"), false],
+    ["the clock went backwards", scripted(10, 5), false],
+    ["a healthy clock (control)", scripted(1_000, 1_300), true],
+  ]
+  it.each(cases)(
+    "%s: response unchanged, one count, gauge released once, duration only if measured",
+    async (_label, now, measured) => {
+      const plain = await start({})
+      const expected = await (
+        await fetch(`${plain.base}/v1/preview-jobs/0123456789abcdef`)
+      ).text()
+      const m = metricsHarness()
+      const { base } = await start({ observer: m.observer, now })
+      const response = await fetch(`${base}/v1/preview-jobs/0123456789abcdef`)
+      expect(response.status).toBe(200)
+      expect(await response.text()).toBe(expected)
+      await settle()
+      expect(m.requests("preview_jobs_item", "2xx")).toBe(1)
+      expect(m.inFlight()).toBe(0)
+      expect(m.durationCount("preview_jobs_item")).toBe(measured ? 1 : 0)
+      const sum = m.registry
+        .snapshot()
+        .families.find(
+          (f) => f.name === "peephole_http_request_duration_seconds",
+        )
+        ?.samples.find((s) => s.labels[0] === "preview_jobs_item")?.sum
+      // no invented 0 ms observation: an unmeasured request adds nothing to count or sum
+      expect(sum).toBeCloseTo(measured ? 0.3 : 0)
+    },
+  )
+  it("an aborted request releases once even when the clock throws on every read", async () => {
+    const m = metricsHarness()
+    let release: (() => void) | undefined
+    const { port } = await start({
+      observer: m.observer,
+      now: scripted("throw"),
+      handle: () =>
+        new Promise<PreviewHttpResponse>((resolve) => {
+          release = () => resolve({ status: 200, headers: {}, body: {} })
+        }),
+    })
+    const socket = net.connect({ host: "127.0.0.1", port })
+    sockets.push(socket)
+    socket.on("error", () => undefined)
+    socket.write(
+      "GET /v1/preview-jobs/0123456789abcdef HTTP/1.1\r\nHost: x\r\n\r\n",
+    )
+    for (let i = 0; i < 100 && m.inFlight() !== 1; i += 1) await settle()
+    expect(m.inFlight()).toBe(1)
+    socket.destroy()
+    for (let i = 0; i < 100 && m.inFlight() !== 0; i += 1) await settle()
+    release?.()
+    await settle()
+    expect(m.inFlight()).toBe(0)
+    expect(m.totalRequests()).toBe(0)
+  })
+  it("started, completed and aborted pair up exactly once per request, finish and close notwithstanding", async () => {
+    const events = { started: 0, completed: 0, aborted: 0 }
+    const observer: HttpRequestObserver = {
+      started: () => void (events.started += 1),
+      completed: () => void (events.completed += 1),
+      aborted: () => void (events.aborted += 1),
+    }
+    const { base, port } = await start({ observer })
+    for (let i = 0; i < 10; i += 1)
+      await (await fetch(`${base}/healthz`)).text()
+    for (let i = 0; i < 5; i += 1) {
+      const socket = net.connect({ host: "127.0.0.1", port })
+      sockets.push(socket)
+      socket.on("error", () => undefined)
+      socket.write("GET /healthz HTTP/1.1\r\nHost: x\r\n") // incomplete: never a request
+      socket.destroy()
+    }
+    await settle()
+    await settle()
+    expect(events.started).toBe(events.completed + events.aborted)
+    expect(events.completed).toBe(10)
+  })
+  it("the observer's own release stays exactly once even if completed is invoked after an abort", () => {
+    const m = metricsHarness()
+    m.observer.started()
+    m.observer.aborted()
+    m.observer.completed({
+      method: "GET",
+      url: "/healthz",
+      status: 200,
+      durationSeconds: undefined,
+    })
+    expect(m.inFlight()).toBe(0)
+  })
+})

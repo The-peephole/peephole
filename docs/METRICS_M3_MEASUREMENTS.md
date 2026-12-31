@@ -28,3 +28,4 @@ order (off/on, on/off), three independent script runs (about 100 s each). "On" a
 - On the real API each request also authenticates and queries a database, so the relative cost there is expected to be much smaller, but that is not measured here.
 - Memory: the registry holds a fixed set of cells (no growth with traffic: label values are closed sets, tested). Heap behaviour under sustained traffic was **not** measured here.
 - Not measured and left to the integration verification after M4: cost with the real API and workers, the whole exposition at 353 series under scrape load, long-run memory.
+- These figures were taken at `42b40ed`. The clock-failure handling added to `observeRequest` afterwards (two guarded clock reads instead of one unguarded pair) was not re-measured; the 7-8% observation and the noise described above stand as recorded, and are neither a confirmed drop nor a statement of no cost.

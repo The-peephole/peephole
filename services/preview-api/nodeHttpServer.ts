@@ -34,8 +34,12 @@ export interface HttpRequestObserver {
     readonly method: string | undefined
     readonly url: string | undefined
     readonly status: number
-    /** Monotonic, seconds. */
-    readonly durationSeconds: number
+    /**
+     * Monotonic seconds, or undefined when it could not be measured (a clock
+     * that threw, returned a non-finite value or went backwards). Never a
+     * made-up 0: the response is still counted, the duration is not.
+     */
+    readonly durationSeconds: number | undefined
   }): void
   aborted(): void
 }
@@ -235,28 +239,44 @@ function observeRequest(
   request: IncomingMessage,
   response: ServerResponse,
 ): void {
-  let startedAt: number
+  // Reading the clock is separate from tracking the request: a clock failure
+  // costs only the duration, never the in-flight release or the count.
+  const readClock = (): number | undefined => {
+    try {
+      const value = now()
+      return Number.isFinite(value) ? value : undefined
+    } catch {
+      return undefined
+    }
+  }
+  const startedAt = readClock()
   try {
-    startedAt = now()
     observer.started()
   } catch {
     return
   }
   let settled = false
   const settle = (completed: boolean): void => {
+    // exactly one release, whichever of finish/close comes first (or both)
     if (settled) return
     settled = true
     try {
-      if (completed) {
-        observer.completed({
-          method: request.method,
-          url: request.url,
-          status: response.statusCode,
-          durationSeconds: Math.max(0, (now() - startedAt) / 1000),
-        })
-      } else {
+      if (!completed) {
         observer.aborted()
+        return
       }
+      const endedAt = readClock()
+      observer.completed({
+        method: request.method,
+        url: request.url,
+        status: response.statusCode,
+        durationSeconds:
+          startedAt !== undefined &&
+          endedAt !== undefined &&
+          endedAt >= startedAt
+            ? (endedAt - startedAt) / 1000
+            : undefined,
+      })
     } catch {
       // metrics never affect the response
     }

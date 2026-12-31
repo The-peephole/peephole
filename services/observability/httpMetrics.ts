@@ -173,7 +173,13 @@ export function createHttpMetrics(registry: MetricsRegistry): HttpMetrics {
         if (statusClass === undefined) return
         const route = classifyHttpRoute(info.method, info.url)
         registry.inc(HTTP_REQUESTS, { route, status_class: statusClass })
-        if (TIMED.has(route))
+        // an unmeasured duration is skipped, never recorded as 0
+        if (
+          TIMED.has(route) &&
+          info.durationSeconds !== undefined &&
+          Number.isFinite(info.durationSeconds) &&
+          info.durationSeconds >= 0
+        )
           registry.observe(HTTP_DURATION, { route }, info.durationSeconds)
       },
       aborted() {
