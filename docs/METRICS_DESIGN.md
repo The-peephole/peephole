@@ -394,6 +394,11 @@ Rules:
   returns a fixed fallback (`other`, `UNKNOWN`) otherwise. There is no code path that interpolates caller-supplied text into a series.
 - Forbidden anywhere in the output: ids and subjects, owner/repository/commit, URLs, host names, filesystem paths, cache keys, error messages, process output,
   environment values, tokens. The renderer additionally rejects (and counts under `peephole_metrics_render_rejected_total`) any value or label that is not `[A-Za-z0-9_.:+-]`.
+- **Two layers at the output boundary.** The generic formatter (`renderPrometheus`) is a pure function that checks that a snapshot is *well formed*: the snapshot schema, names and
+  characters, finite numbers, consistent histograms, and that no name appears twice on the wire (a histogram `x` also owns `x_bucket`, `x_sum` and `x_count`, so a gauge `x_sum`
+  from another source collides; `combineSnapshots` refuses the same collision). It cannot know what the product may expose. The **trusted renderer**
+  (`createMetricsRenderer(definitions)`) is the product boundary: it renders only if every family, type, help text, label name, histogram bound set and **every label value** is exactly the one
+  in the fixed catalogue, otherwise the whole render fails with `UNREGISTERED` and no text is returned. A label value that merely has valid characters is not enough.
 - Hostile-input tests feed every recording site with identifiers, paths, URLs, long strings and secret-looking values and prove that none of them appears in
   the output and that the series count does not change.
 - The output is `text/plain`, never HTML; the listener sends no cookies and accepts no input.
