@@ -22,7 +22,12 @@ async function sources(directory: string): Promise<Array<[string, string]>> {
 /** Local imports of a source file, resolved to existing .ts paths. */
 function localImports(file: string, source: string): string[] {
   const found: string[] = []
-  for (const match of source.matchAll(
+  // `import type` / `export type ... from` are erased by the compiler: not a runtime route
+  const runtime = source.replace(
+    /(?:import|export)\s+type\s+[\s\S]*?from\s+["'][^"']+["']/g,
+    "",
+  )
+  for (const match of runtime.matchAll(
     /(?:from|import)\s+["'](\.[^"']+)["']/g,
   )) {
     found.push(path.resolve(path.dirname(file), `${match[1] as string}.ts`))
@@ -35,8 +40,8 @@ describe("production wiring of the metrics endpoint (server.ts)", () => {
     const source = await read("services/production/server.ts")
     const order = [
       "await routing.tlsAskServer.listen()",
-      "await startNodePreviewApi",
       "const metrics = composeMetricsRuntime(",
+      "await startNodePreviewApi",
       "void metrics.start()",
       "const shutdown = async",
       "workerObservability.logSnapshot()",
@@ -54,7 +59,7 @@ describe("production wiring of the metrics endpoint (server.ts)", () => {
     const source = await read("services/production/server.ts")
     const call = source.slice(
       source.indexOf("composeMetricsRuntime({"),
-      source.indexOf("void metrics.start()"),
+      source.indexOf("const api = await startNodePreviewApi"),
     )
     expect(call).toContain("apiConfig.port")
     expect(call).toContain("productionConfig.artifactPort")
@@ -62,6 +67,9 @@ describe("production wiring of the metrics endpoint (server.ts)", () => {
     expect(call).toContain("workerMetrics: workerObservability.metrics")
     expect(call).toContain("version: readPackageVersion,")
     expect(call).toContain("env: process.env")
+    // the API is handed the observers of the same runtime, nothing else
+    expect(source).toContain("httpObserver: metrics.http,")
+    expect(source).toContain("admissionObserver: metrics.admission,")
   })
   it("does not wrap start or stop in anything that could change the server's outcome", async () => {
     const source = await read("services/production/server.ts")

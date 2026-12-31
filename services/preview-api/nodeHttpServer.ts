@@ -6,6 +6,7 @@ import {
   type ServerResponse,
 } from "node:http"
 import type { AddressInfo } from "node:net"
+import { performance } from "node:perf_hooks"
 
 import type { PreviewApiErrorCode, PreviewRequester } from "../../types/preview"
 import type { PreviewHttpRequest, PreviewHttpResponse } from "./http"
@@ -18,6 +19,26 @@ const DEFAULT_REQUEST_TIMEOUT_MS = 15_000
 export type PreviewHttpHandler = (
   request: PreviewHttpRequest,
 ) => Promise<PreviewHttpResponse>
+
+/**
+ * Port for request metrics (docs/METRICS_DESIGN.md, M3). Optional: when it is
+ * absent the server attaches nothing to a request. For every request exactly
+ * one of `completed` (the response was handed to the socket, with the status
+ * the server wrote) or `aborted` (the connection closed first, no response
+ * completed) follows `started`. Implementations must not throw; the server
+ * also guards every call, so a failing observer cannot change a response.
+ */
+export interface HttpRequestObserver {
+  started(): void
+  completed(info: {
+    readonly method: string | undefined
+    readonly url: string | undefined
+    readonly status: number
+    /** Monotonic, seconds. */
+    readonly durationSeconds: number
+  }): void
+  aborted(): void
+}
 
 export interface NodePreviewApiServerOptions {
   handlePreviewRequest: PreviewHttpHandler
@@ -36,6 +57,9 @@ export interface NodePreviewApiServerOptions {
   isReady?: () => boolean | Promise<boolean>
   maxBodyBytes?: number
   requestTimeoutMs?: number
+  httpObserver?: HttpRequestObserver
+  /** Monotonic milliseconds; tests only. Defaults to performance.now. */
+  monotonicNow?: () => number
 }
 
 export interface ListenOptions {
@@ -59,7 +83,10 @@ export class NodePreviewApiServer {
       throw new Error("Preview API request timeout must be a positive integer.")
     }
 
+    const observer = options.httpObserver
+    const monotonicNow = options.monotonicNow ?? (() => performance.now())
     this.server = createServer((request, response) => {
+      if (observer) observeRequest(observer, monotonicNow, request, response)
       void this.handle(request, response, maxBodyBytes)
     })
     this.server.requestTimeout = requestTimeoutMs
@@ -199,6 +226,43 @@ export class NodePreviewApiServer {
       )
     }
   }
+}
+
+/** Attaches the metrics observer to one request; never throws, never alters the response. */
+function observeRequest(
+  observer: HttpRequestObserver,
+  now: () => number,
+  request: IncomingMessage,
+  response: ServerResponse,
+): void {
+  let startedAt: number
+  try {
+    startedAt = now()
+    observer.started()
+  } catch {
+    return
+  }
+  let settled = false
+  const settle = (completed: boolean): void => {
+    if (settled) return
+    settled = true
+    try {
+      if (completed) {
+        observer.completed({
+          method: request.method,
+          url: request.url,
+          status: response.statusCode,
+          durationSeconds: Math.max(0, (now() - startedAt) / 1000),
+        })
+      } else {
+        observer.aborted()
+      }
+    } catch {
+      // metrics never affect the response
+    }
+  }
+  response.once("finish", () => settle(true))
+  response.once("close", () => settle(false))
 }
 
 function sendRedirect(response: ServerResponse, location: string): void {

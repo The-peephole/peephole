@@ -226,11 +226,11 @@ describe("the exposition", () => {
     const first = await scrape(port)
     expect(first.status).toBe(200)
     const families = parseExposition(first.text)
-    expect(families).toHaveLength(12 + 4)
+    expect(families).toHaveLength(12 + 4 + 4)
     const lineCount = first.text
       .split("\n")
       .filter((l) => l !== "" && !l.startsWith("#")).length
-    expect(lineCount).toBe(151 + 3 + 1)
+    expect(lineCount).toBe(151 + 3 + 1 + 198)
     expect(first.text).toContain("peephole_worker_jobs_started_total 1\n")
     expect(first.text).toContain(
       'peephole_worker_job_errors_total{code="BUILD_FAILED"} 1\n',
@@ -318,7 +318,7 @@ describe("failures stay inside the metrics endpoint", () => {
     const response = await scrape(port)
     expect(response.status).toBe(200)
     const families = parseExposition(response.text)
-    expect(families).toHaveLength(16)
+    expect(families).toHaveLength(20)
     expect(
       families.find((f) => f.name === "peephole_worker_jobs_started_total")
         ?.samples,
@@ -532,5 +532,54 @@ describe("start and stop race without blocking the product", () => {
     expect(lines).toEqual([
       "[peephole] metrics listener not started (code=STOPPED)",
     ])
+  })
+})
+
+describe("request observers of the runtime (M3)", () => {
+  it("are undefined when metrics are off or misconfigured, so nothing can be attached", () => {
+    for (const env of [
+      {},
+      { PEEPHOLE_METRICS: "0", PEEPHOLE_METRICS_PORT: "9100" },
+      { PEEPHOLE_METRICS: "true", PEEPHOLE_METRICS_PORT: "9100" },
+      { PEEPHOLE_METRICS: "1" },
+      { PEEPHOLE_METRICS: "1", PEEPHOLE_METRICS_PORT: "8787" },
+    ]) {
+      const { runtime } = compose(env as NodeJS.ProcessEnv)
+      expect(runtime.http).toBeUndefined()
+      expect(runtime.admission).toBeUndefined()
+    }
+  })
+  it("feed the same registry the scrape reads, and the exposition stays strict with 353 series", async () => {
+    const port = await freeLoopbackPort()
+    const { runtime } = compose(envOn(port))
+    await runtime.start()
+    expect(runtime.http).toBeDefined()
+    runtime.http?.started()
+    runtime.http?.completed({
+      method: "POST",
+      url: "/v1/preview-jobs",
+      status: 202,
+      durationSeconds: 0.04,
+    })
+    runtime.admission?.record("created_miss")
+    runtime.admission?.record("replay")
+    runtime.http?.started() // still in flight during the scrape
+    const response = await scrape(port)
+    expect(response.status).toBe(200)
+    expect(response.text).toContain(
+      'peephole_http_requests_total{route="preview_jobs_create",status_class="2xx"} 1\n',
+    )
+    expect(response.text).toContain(
+      'peephole_admission_total{family="static",result="created_miss"} 1\n',
+    )
+    expect(response.text).toContain(
+      'peephole_admission_total{family="static",result="replay"} 1\n',
+    )
+    expect(response.text).toContain("peephole_http_requests_in_flight 1\n")
+    expect(parseExposition(response.text)).toHaveLength(12 + 4 + 4)
+    const lines = response.text
+      .split("\n")
+      .filter((l) => l !== "" && !l.startsWith("#")).length
+    expect(lines).toBe(353)
   })
 })
