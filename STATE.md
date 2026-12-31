@@ -1,6 +1,6 @@
 # STATE.md — where Peephole stands (update in the PR that changes it)
 
-Last verified: 2026-12-30 against `main` = `94dc11b` (v0.3.1 line). Rules: `AGENTS.md`. Verify with
+Last verified: 2026-12-31 against `main` = `82dec53` (v0.3.1 line). Rules: `AGENTS.md`. Verify with
 `git log` and the code before trusting this file.
 
 ## Shipped baseline
