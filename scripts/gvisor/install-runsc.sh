@@ -84,7 +84,11 @@ verify_release_dir() {
   # no file that the manifest does not know about
   diff -q <(cd "$dir" && find . -type f ! -name '.manifest.sha256' | LC_ALL=C sort) \
           <(sed 's/^[0-9a-f]*  //' "$dir/.manifest.sha256" | LC_ALL=C sort) >/dev/null || return 1
-  line="$("$dir/runsc" --version 2>&1 | head -n 1)" || return 1
+  # Capture the whole output, then take its first line. `| head -n 1` lets head
+  # exit while runsc still writes its second line: runsc dies of SIGPIPE (141)
+  # and `pipefail` turns a healthy installation into a failure.
+  line="$("$dir/runsc" --version 2>&1)" || return 1
+  line="${line%%$'\n'*}"
   [[ "$line" == *"release-$RELEASE"* ]] || return 1
 }
 
@@ -197,7 +201,9 @@ done
 [[ -d "$EXTRACT/gvisor-bin" ]] || die "the archive has no gvisor-bin/ helper directory"
 chmod a+rx "$EXTRACT/runsc" "$EXTRACT/containerd-shim-runsc-v1"
 find "$EXTRACT/gvisor-bin" -type f -exec chmod a+rx {} +
-VERSION_LINE="$("$EXTRACT/runsc" --version 2>&1 | head -n 1)" || die "the extracted runsc does not run"
+# Whole output first, first line second (no `| head`: see verify_release_dir).
+VERSION_LINE="$("$EXTRACT/runsc" --version 2>&1)" || die "the extracted runsc does not run"
+VERSION_LINE="${VERSION_LINE%%$'\n'*}"
 [[ "$VERSION_LINE" == *"release-$RELEASE"* ]] || die "the archive contains '$VERSION_LINE', not release-$RELEASE; nothing was installed"
 
 # manifest of exactly what was extracted, checked again on every later run
