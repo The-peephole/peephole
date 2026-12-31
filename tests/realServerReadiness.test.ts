@@ -436,9 +436,29 @@ describe.skipIf(!realServerReadinessEnabled(process.env))(
           } catch {
             observation = { verdict: "INCONCLUSIVE", code: "OBSERVATION_ERROR" }
           }
-          process.stdout.write(
-            `${formatObservation({ mode: metricsMode, check, sourceSha, observation })}\n`,
-          )
+          // a line that cannot be formatted must never end the run: the observation is
+          // recorded as inconclusive with a fixed code instead
+          let line: string
+          try {
+            line = formatObservation({
+              mode: metricsMode,
+              check,
+              sourceSha,
+              observation,
+            })
+          } catch {
+            observation = {
+              verdict: "INCONCLUSIVE",
+              code: "OBSERVATION_FORMAT_ERROR",
+            }
+            line = formatObservation({
+              mode: metricsMode,
+              check,
+              sourceSha,
+              observation,
+            })
+          }
+          process.stdout.write(`${line}\n`)
           return observation
         }
         const listeners = async () => {

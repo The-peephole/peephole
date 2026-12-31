@@ -61,7 +61,7 @@ export function formatObservation(input: {
   if (!/^[0-9a-f]{40}$/.test(sourceSha)) throw new Error("bad sha")
   const detail: Record<string, number | boolean> = {}
   for (const [key, value] of Object.entries(observation.detail ?? {})) {
-    if (!/^[a-zA-Z0-9]{1,40}$/.test(key)) throw new Error("bad detail key")
+    if (!/^[a-zA-Z0-9_]{1,40}$/.test(key)) throw new Error("bad detail key")
     if (typeof value !== "number" && typeof value !== "boolean")
       throw new Error("detail values are numbers or booleans")
     detail[key] = value

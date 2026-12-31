@@ -22,6 +22,7 @@ import {
   type OutageSample,
   type Series,
 } from "./support/metricsM4Observation"
+import { formatObservation } from "./support/metricsObservation"
 import { freeLoopbackPort } from "./support/serverCrashHarness"
 
 const runtimes: MetricsRuntime[] = []
@@ -460,5 +461,44 @@ describe("is stopping pgtest safe?", () => {
       verdict: "FAIL",
       code: "OUTAGE_FOREIGN_SESSIONS",
     })
+  })
+})
+
+describe("every observation the harness can emit is a valid evidence line", () => {
+  it("formats the results of all M4 classifiers (a bad detail key once ended a real run)", async () => {
+    const { series } = await liveExposition()
+    const rss = series.get("peephole_process_resident_memory_bytes") ?? 0
+    const ok = Object.fromEntries(READINESS.map((c) => [c, 1])) as never
+    const all = [
+      classifyCollectorsFresh(series, Math.floor(Date.now() / 1000)),
+      classifyEmptyDatabaseZeros(series),
+      classifyWorkerLoops(series),
+      classifyProcessResources(series, {
+        rssBeforeBytes: rss,
+        rssAfterBytes: rss,
+        secondsSinceSpawn: series.get("peephole_process_uptime_seconds") ?? 0,
+      }),
+      classifyReadinessMirror(series, ok),
+      classifyCollectorSessions([{ collectorSessions: 1 } as OutageSample]),
+      classifyOutageSafety([], { database: "d", role: "r" }),
+      ...classifyOutageDuring([]),
+    ]
+    // failing variants carry details too
+    const broken = new Map(series)
+    broken.set('peephole_collector_last_run_ok{collector="shared_db"}', 0)
+    all.push(
+      classifyCollectorsFresh(broken, 0),
+      classifyEmptyDatabaseZeros(new Map()),
+      classifyWorkerLoops(new Map(series)),
+    )
+    for (const observation of all)
+      expect(() =>
+        formatObservation({
+          mode: "on",
+          check: "SOME_CHECK",
+          sourceSha: "a".repeat(40),
+          observation,
+        }),
+      ).not.toThrow()
   })
 })
