@@ -15,6 +15,7 @@ import type { UserEnvironmentSource } from "../../user-environment/userEnvironme
 import {
   GVisorSandboxProvisioner,
   type GVisorSandboxProvisionerOptions,
+  type SandboxAdmissionObserver,
 } from "./gvisorSandboxProvisioner"
 import type { VethNatNetworkProvisioner } from "./networkNamespace"
 import type { ProcessRunner } from "./processRunner"
@@ -33,6 +34,8 @@ export interface ComposeProductionBackendRuntimeOptions {
   networkProvisioner?: VethNatNetworkProvisioner
   resolveDnsConfig?: typeof resolveDnsConfig
   diskManager?: SandboxDiskManager
+  /** Metrics port for sandbox admission; absent when metrics are off. */
+  sandboxAdmissionObserver?: SandboxAdmissionObserver
   /** Portable-test seam; production copies the base rootfs with `cp -a`. */
   rootfsCopier?: GVisorSandboxProvisionerOptions["rootfsCopier"]
   installTimeoutMs?: number
@@ -112,6 +115,7 @@ export function composeProductionBackendRuntime(
     networkProvisioner: options.networkProvisioner,
     diskManager: options.diskManager,
     rootfsCopier: options.rootfsCopier,
+    admissionObserver: options.sandboxAdmissionObserver,
   })
   const installRunner = new RunscCommandRunner({
     network: "sandbox",

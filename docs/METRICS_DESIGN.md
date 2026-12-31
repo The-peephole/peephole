@@ -277,6 +277,21 @@ is visible rather than silently wrong.
 
 Not proposed: the number of live containers from `runsc list` (it spawns a process); allocations and leases are the proxy. Per-bundle or per-lease series: never.
 
+#### 6.5.1 M5 as implemented
+
+**Collectors** (same contract as 6.4.1: background only, one run at a time, a timeout keeps the slot until the work really ends, atomic commit, stale after 4 intervals, nothing exists when metrics are off):
+- `host_sandbox` (interval 15 s, timeout 12 s) asks the allocator itself: `readAllocationReservation()` (S5a: allocation count, the reservation sum admission uses, free bytes of the bundles filesystem) and `readAdmissionHeadroom(expectedOutsideBytes)`, with the same `expectedOutsideBytes` provider readiness uses. The headroom flag is the allocator's decision, not a copy of its rule: **1** admits, **0** is the admission rule's own refusal (a typed `InsufficientHostDiskSpaceError`, S5b), and an error that prevents deciding **rejects the whole collection** (the older `hasAdmissionHeadroom`, which answers false for any error, is deliberately not used because it would turn unknown into 0). It never creates the bundles root, takes no lock, runs no host tool.
+- `host_network` counts `NetworkLeaseManager.listOwnedLeases()` (the lease manager's own ownership rules; it takes the lease manager's lock for the duration of the listing, as the maintenance reaper does every tick, so it can wait for an allocator but never creates a lease, a namespace or a rule) and reports the constant pool size `NETWORK_POOL_SIZE`.
+- `process` also reports `peephole_maintenance_tick_age_seconds`: `MaintenanceHeartbeat.ageMs()` (a read-only accessor added here) = time since the last tick **finished**, whether it succeeded or not.
+
+**Sandbox admission** (`peephole_host_sandbox_admission_total{result}`): observed at `GVisorSandboxProvisioner.allocate` (both the static and the backend-runtime provisioner, which share the disk manager): `admitted` (the workspace was built), `refused_disk` (only the typed refusal, also inside an `AggregateError`) or `failed` (everything else, including a failure after the disk was granted and a tool's ENOSPC). **`refused_disk` means only that the disk admission rule refused; it does not say the failed attempt's resources were reclaimed.** Whether cleanup succeeded is visible in the allocation count, reserved bytes and retired-bundle state, not in this label (after the allocator fix #106 a refusal whose cleanup succeeds returns the original typed error; if cleanup also fails the typed error is still found inside the `AggregateError`). With metrics off `allocate` returns the very promise it always did.
+
+**Maintenance** (`maintenance_runs_total{task,result}`, `maintenance_reaped_total{task}`): the tick starts all tasks at once and `Promise.all`s them; each task's promise is only watched, so values, rejections and ordering are unchanged (tested, and the order of the two helper arrays that production names by index is pinned). Nine tasks: `container`, `network`, `secret`, `artifact_host`, `cache_purge`, `database`, `credential`, `user_env`, `user_env_sweep`.
+- A run is `ok` when its promise resolved, `error` when it rejected. The artifact-cache purge swallows its own failure (it logs and returns 0), so the log line it already writes is what marks that run `error`.
+- **Removals are counted only from what a successful reaper returns** (the list of removed ids, or a count). A reaper that throws after removing some items reports no partial progress, so those removals are **not counted: the series is a lower bound**. An attempt is never counted as a removal. The network reaper returns nothing, so it has run counts and **no** removal series; the retired-bundle sweep happens inside the container reaper and is not reported separately, so it has no task of its own.
+
+**Not in M5:** the GitHub collector and its series, and any change to what a reaper, the allocator or the lease manager does.
+
 ### 6.6 Process and readiness (process-local)
 
 | Metric | Type | Labels | Source | Status |
@@ -346,15 +361,17 @@ histogram uses its own 9 bounds (12 lines per combination).
 | Process scrape counters and `build_info` | 4 | 0 | M2 |
 | API and admission (52 request counters, 11 duration combinations x 12, in-flight, 13 admission results) | 198 | 132 | M3 |
 | Shared PostgreSQL gauges (25), process gauges (6), readiness mirror (6), worker loops (15), freshness of 3 collectors (18) | 70 | 0 | M4 (as implemented, see 6.4.1) |
-| Deferred out of the original M4: freshness of `host_sandbox`, `host_network` and `github` (18), GitHub quota and cache series (4) | 22 | 0 | M5 / the GitHub change |
-| Host resources and maintenance | 34 | 0 | M5 |
+| Freshness of `host_sandbox` and `host_network` (12), 6 host gauges, 3 sandbox admission results, 18 maintenance run counters (9 tasks x 2), 8 removal counters, the tick age (1) | 48 | 0 | M5 (as implemented, see 6.5.1) |
+| Still deferred: freshness of `github` (6) and the GitHub quota and cache series (4) | 10 | 0 | the GitHub change |
 | Job duration (2 x 18), lease recovery, end-to-end latency (3 x 18) | 91 | 90 | M6 |
-| **Total of the full v1 catalogue** | **567** | **348** | |
-| Cumulative after M1 / M2 / M3 / M4 / M5 / M6 | 151 / 155 / 353 / **423** / 476 / 567 | | |
+| **Total of the full v1 catalogue** | **572** | **348** | |
+| Cumulative after M1 / M2 / M3 / M4 / M5 / M6 and the GitHub change | 151 / 155 / 353 / **423** / **471** / 562 / 572 | | |
+
+M5 as implemented is **471** (the plan said 476): the freshness series exist only for the five collectors that are implemented, and the maintenance tasks are the nine the tick really runs (the plan listed eight, including a `retired_bundle` task that cannot be measured separately: its removal happens inside the container reaper and is not reported). The full-v1 total is therefore **572** (567 + 2 more maintenance tasks x 2 results + 1), still under the cap of 600 with a margin of 28.
 
 The original plan counted 442 after M4. M4 as implemented is **423**: +3 for the `delayed` queue state (a queued row whose `available_at` is still in the future is not waiting work), -4 for the GitHub quota and cache series and -18 for the freshness series of the three collectors that do not exist yet (they would report `runs_total 0` for something that never runs). The 22 series move to M5 (host collectors) and to the GitHub change; the full-v1 total stays 567. The test asserts 423 against the catalogue and this marker.
 
-<!-- series-count m1=151 m2=155 m3=353 m4=423 full-v1=567 cap=600 -->
+<!-- series-count m1=151 m2=155 m3=353 m4=423 m5=471 full-v1=572 cap=600 -->
 
 Findings:
 
@@ -484,7 +501,7 @@ Not isolated, as section 9 says: the listener shares the event loop, heap and CP
 | M2 | loopback listener (off by default), configuration validation, production wiring of the existing worker series, scrape counters, `build_info`; **measurement of registry memory, render cost and event-loop effect** | 155 |
 | M3 | HTTP route classification and admission counters (`static` only in v1) | 353 |
 | M4 | collector, shared PostgreSQL gauges (queue and job state; the backend family has no PostgreSQL queue), process gauges, worker loops, readiness mirror, freshness of the three collectors that exist (requires S4, #101) | 423 (design: 442, see 8.1) |
-| M5 | host gauges (sandbox disk, leases, free bytes, headroom), maintenance series | 476 |
+| M5 | host gauges (sandbox disk, leases, free bytes, headroom), sandbox admission, maintenance series (needs S5a #103 and S5b #104) | 471 (design: 476, see 8.1) |
 | M6 | baselines for the next features: job duration, lease recovery, end-to-end latency (database clock), in-flight duplicates | 567 |
 
 ### 11.2 Test layers
@@ -519,7 +536,7 @@ and each leaves product behaviour unchanged:
 
 **S5a as implemented:** `LoopbackSandboxDiskManager.readAllocationReservation()` (optional on the `SandboxDiskManager` interface) returns `{ allocations, reservedOutsideBytes, freeBytes }`: the number of owned, marker-bearing allocations, the sum of their markers' `reservedOutsideBytes` (the same `sumMarkers` admission uses, so the value moves exactly with the admission boundary: a test shows `hasAdmissionHeadroom` flipping at `hard + reserve + outside + reservedOutsideBytes`), and `bavail x bsize` of the bundles filesystem from the same `statFilesystem`. It is read-only: it never creates the bundles root (a missing root rejects), takes no allocation lock (so it never waits for or delays an allocation), runs no host tool and changes no state. A read racing a concurrent create or destroy can fail once without anything being wrong, so, like `hasAdmissionHeadroom`, one retry decides; a persistent error rejects and the caller treats the value as unknown, never as 0. Retired (`.peephole-destroying-*`) and in-construction directories are not allocations and are not counted; a Peephole-shaped directory with a corrupt marker rejects (fail closed), as the allocator does.
 
-**S5b as implemented:** `InsufficientHostDiskSpaceError` (in `sandboxDisk.ts`) is what `assertFreeSpace` now throws instead of a plain `Error`; the message is byte-for-byte the old one, `name` stays `"Error"`, and the numbers (`availableBytes`, `requiredBytes`) are fields. `isInsufficientHostDiskSpace(error)` is true for it and for an `AggregateError` that contains it (to depth 3): `createAllocation` wraps the original error in an `AggregateError` when the cleanup of the half-made bundle also fails. It is false for anything else, **including a plain error whose text says the same thing or a tool's "No space left on device"**: only the admission rule's own refusal is a refusal; a failing `fallocate` is a failed allocation. The refusal conditions (`hard + reserve + outside + reserved`) are unchanged and re-asserted. **Observed while testing, not changed here:** after the image is allocated the second free-space check can fail; the bundle is then already published and `destroyAllocation` is called from inside the allocation lock, which is not re-entrant, so the cleanup waits for the 10 s lock timeout and the caller gets an `AggregateError` (original error first) instead of the original. This is why the classifier looks inside aggregates; the self-wait itself is a separate defect for the owner to decide on.
+**S5b as implemented:** `InsufficientHostDiskSpaceError` (in `sandboxDisk.ts`) is what `assertFreeSpace` now throws instead of a plain `Error`; the message is byte-for-byte the old one, `name` stays `"Error"`, and the numbers (`availableBytes`, `requiredBytes`) are fields. `isInsufficientHostDiskSpace(error)` is true for it and for an `AggregateError` that contains it (to depth 3): `createAllocation` wraps the original error in an `AggregateError` when the cleanup of the half-made bundle also fails. It is false for anything else, **including a plain error whose text says the same thing or a tool's "No space left on device"**: only the admission rule's own refusal is a refusal; a failing `fallocate` is a failed allocation. The refusal conditions (`hard + reserve + outside + reserved`) are unchanged and re-asserted. **Fixed separately (`fix/sandbox-disk-allocation-cleanup-lock`):** a failure after the bundle was published used to call `destroyAllocation()` from inside the allocation lock; the lock is not re-entrant, so the cleanup waited for the 10 s lock timeout and the caller got an `AggregateError` with a bundle left behind. The cleanup now runs under the lock `createAllocation` already holds (ownership proofs, workspace safety proof, retirement by rename) and the slow recursive removal runs after the lock is released; the original error is returned when cleanup succeeds, and both errors when it does not.
 
 **S4 as implemented:** `ReadinessProbe.snapshot()` returns a fresh, deeply frozen `{ shuttingDown, ready, checks: [{ name, state: ok|failing|unknown, ageMs }] }` from results the existing `evaluate` already produced. It runs no check, starts no timer and never touches the cache, the timeouts, the log or the answer of `isReady()`. A check that has not finished an evaluation is `unknown` (not failing); a thrown, timed-out or still-outstanding check is `failing`, exactly as `/readyz` judges it. During shutdown `ready` is `false` and `shuttingDown` is `true` at once (as `isReady()`), results of an evaluation that finishes after shutdown began are not recorded (as the cache), and earlier results stay as they were. Tests: `tests/readinessSnapshot.test.ts`.
 

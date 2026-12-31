@@ -20,10 +20,23 @@ import { CpArchiveRootfsCopier, type RootfsCopier } from "./rootfsCopy"
 import { runscDeleteArgs, runscKillArgs } from "./runscCli"
 import {
   directoryLogicalBytes,
+  isInsufficientHostDiskSpace,
   LoopbackSandboxDiskManager,
   type SandboxDiskManager,
 } from "./sandboxDisk"
 import { normalizeSandboxWorkspaceOwnership } from "./sandboxWorkspaceOwnership"
+
+/**
+ * What one `allocate` call came to, for metrics: the sandbox was admitted and
+ * built, refused by the host-disk admission rule (the typed
+ * InsufficientHostDiskSpaceError, never a guess from text), or failed for any
+ * other reason.
+ */
+export type SandboxAdmissionResult = "admitted" | "refused_disk" | "failed"
+
+export interface SandboxAdmissionObserver {
+  record(result: SandboxAdmissionResult): void
+}
 
 export interface GVisorSandboxProvisionerOptions {
   runscBinaryPath?: string
@@ -40,6 +53,8 @@ export interface GVisorSandboxProvisionerOptions {
   /** Test seam for hosts that cannot perform Linux uid/gid ownership changes. */
   normalizeWorkspaceOwnership?: typeof normalizeSandboxWorkspaceOwnership
   now?: () => Date
+  /** Optional metrics port; absent, `allocate` is exactly the unobserved call. */
+  admissionObserver?: SandboxAdmissionObserver
 }
 
 /**
@@ -79,7 +94,28 @@ export class GVisorSandboxProvisioner implements SandboxProvisioner {
     this.now = options.now ?? (() => new Date())
   }
 
-  async allocate(jobId: string): Promise<GVisorPreviewWorkspace> {
+  allocate(jobId: string): Promise<GVisorPreviewWorkspace> {
+    const observer = this.options.admissionObserver
+    // No observer: the very same promise as before, no extra step.
+    if (observer === undefined) return this.allocateUnobserved(jobId)
+    return this.allocateUnobserved(jobId).then(
+      (workspace) => {
+        record(observer, "admitted")
+        return workspace
+      },
+      (error: unknown) => {
+        record(
+          observer,
+          isInsufficientHostDiskSpace(error) ? "refused_disk" : "failed",
+        )
+        throw error
+      },
+    )
+  }
+
+  private async allocateUnobserved(
+    jobId: string,
+  ): Promise<GVisorPreviewWorkspace> {
     const futureOutsideBytes = FUTURE_OUTSIDE_BYTES
     const allocation = await this.diskManager.createAllocation({
       expectedOutsideBytes: await expectedJobOutsideBytes(
@@ -273,4 +309,15 @@ export async function expectedJobOutsideBytes(
   baseRootfsImage: string,
 ): Promise<number> {
   return (await directoryLogicalBytes(baseRootfsImage)) + FUTURE_OUTSIDE_BYTES
+}
+
+function record(
+  observer: SandboxAdmissionObserver,
+  result: SandboxAdmissionResult,
+): void {
+  try {
+    observer.record(result)
+  } catch {
+    // metrics never change an allocation's outcome
+  }
 }

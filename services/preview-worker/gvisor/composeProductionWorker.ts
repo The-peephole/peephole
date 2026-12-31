@@ -13,6 +13,7 @@ import type { PreviewControlPlane } from "../../preview-api/controlPlane"
 import {
   GVisorSandboxProvisioner,
   type GVisorSandboxProvisionerOptions,
+  type SandboxAdmissionObserver,
 } from "./gvisorSandboxProvisioner"
 import type { resolveDnsConfig } from "./dnsConfig"
 import type { VethNatNetworkProvisioner } from "./networkNamespace"
@@ -52,6 +53,8 @@ export interface ComposeProductionWorkerOptions {
   normalizeWorkspaceOwnership?: GVisorSandboxProvisionerOptions["normalizeWorkspaceOwnership"]
   /** Structured worker log sink (see workerLog.ts); never required. */
   log?: (event: WorkerLogEvent) => void
+  /** Metrics port for sandbox admission; absent when metrics are off. */
+  sandboxAdmissionObserver?: SandboxAdmissionObserver
 }
 
 /**
@@ -89,6 +92,7 @@ export function composeProductionWorker(
     diskManager: options.diskManager,
     rootfsCopier: options.rootfsCopier,
     normalizeWorkspaceOwnership: options.normalizeWorkspaceOwnership,
+    admissionObserver: options.sandboxAdmissionObserver,
   })
   const installRunner = new RunscCommandRunner({
     network: "sandbox",

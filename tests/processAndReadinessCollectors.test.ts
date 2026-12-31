@@ -114,7 +114,7 @@ describe("process collector", () => {
     const collector = createProcessCollector(sources().s)
     expect(collector.name).toBe("process")
     expect(collector.timeoutMs).toBeLessThan(collector.intervalMs)
-    expect(collector.owned).toHaveLength(3 + 3 + 15)
+    expect(collector.owned).toHaveLength(3 + 1 + 3 + 15)
   })
   describe("real Node sources", () => {
     it("are finite and plausible, and the event-loop window exists only between enable and disable", async () => {

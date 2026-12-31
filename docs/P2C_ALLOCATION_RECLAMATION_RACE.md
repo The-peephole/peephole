@@ -122,3 +122,12 @@ single release, lock-timeout leaves the bundle intact.
 * `destroyAllocation()` now depends on the allocation lock (10 s timeout).
 * Linux-only lock-contention tests are skipped on Windows. No long soak and no low-memory run (not in scope).
 * The rate of the original failure under real timing on the `fs.cp` product was not measured.
+
+## Addendum (2026-12-31): the failure path of `createAllocation` and the lock contract
+
+Found while writing the metrics support PRs: `createAllocation()` called `destroyAllocation()` from inside its own allocation lock after a failure that came after the
+bundle had been published (a failing `fallocate`, a failed directory sync, the second free-space check). The lock is not re-entrant, so the cleanup waited for the 10 s
+lock timeout and then failed; the caller received an `AggregateError` and a published bundle was left behind for the reaper. The contract of this document is unchanged and
+is what the fix follows: the retirement (ownership proof, collision check, in-flight registration, the rename that releases the reservation) happens under the lock, the
+slow recursive removal happens after it is released, and a retired bundle that could not be removed is finished by `reapRetiredAllocations()`.
+The failure path now does the lock-needing part under the lock it already holds (`retireUnderLock`, also used by `destroyAllocation`) and the removal after releasing it.

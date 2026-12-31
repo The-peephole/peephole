@@ -16,6 +16,15 @@ import {
   createSharedStateCollector,
   type SharedStateReader,
 } from "./sharedStateCollector"
+import {
+  createHostNetworkCollector,
+  createHostSandboxCollector,
+  type HostNetworkSource,
+  type HostSandboxSources,
+} from "./hostCollectors"
+import { createHostObservers, hostMetricDefinitions } from "./hostMetrics"
+import type { MaintenanceObserver } from "../shared/maintenanceObserver"
+import type { SandboxAdmissionObserver } from "../preview-worker/gvisor/gvisorSandboxProvisioner"
 import { createHttpMetrics } from "./httpMetrics"
 import { readMetricsConfig, METRICS_BIND_HOST } from "./metricsConfig"
 import type { HttpRequestObserver } from "../preview-api/nodeHttpServer"
@@ -64,6 +73,9 @@ export interface MetricsRuntime {
   /** Observers for the preview API (M3); undefined when metrics are off, so nothing is attached. */
   readonly http: HttpRequestObserver | undefined
   readonly admission: PreviewAdmissionObserver | undefined
+  /** Observers for the host (M5): sandbox admission and the maintenance tick; undefined when metrics are off. */
+  readonly sandbox: SandboxAdmissionObserver | undefined
+  readonly maintenance: MaintenanceObserver | undefined
   readonly enabled: boolean
   readonly listening: boolean
   start(): Promise<void>
@@ -89,6 +101,13 @@ export interface MetricsRuntimeOptions {
     /** `ReadinessProbe.snapshot()` only: the mirror never runs a check. */
     readonly readiness?: ReadinessSource
     readonly workerLoops?: ProcessSources["loops"]
+    /** M5 host collectors: read-only views of the objects the product already owns. */
+    readonly host?: {
+      readonly sandbox?: HostSandboxSources
+      readonly network?: HostNetworkSource
+      /** Seconds since the last maintenance tick finished (read of the heartbeat). */
+      readonly maintenanceAgeSeconds?: () => number
+    }
     readonly intervalMs?: number
     /** Tests: replace the real process sources or the runner clocks. */
     readonly processSources?: ProcessSources
@@ -108,6 +127,8 @@ export interface MetricsRuntimeOptions {
 const INERT: MetricsRuntime = Object.freeze({
   http: undefined,
   admission: undefined,
+  sandbox: undefined,
+  maintenance: undefined,
   enabled: false,
   listening: false,
   start: () => Promise.resolve(),
@@ -137,10 +158,12 @@ export function composeMetricsRuntime(
       ...selfMetricDefinitions(version),
       ...httpMetricDefinitions(),
       ...collectorMetricDefinitions(),
+      ...hostMetricDefinitions(),
     ]
     const registry = createMetricsRegistry(own)
     registry.set("peephole_build_info", { version }, 1)
     const httpMetrics = createHttpMetrics(registry)
+    const hostObservers = createHostObservers(registry)
     const renderer = createMetricsRenderer([
       ...own,
       ...WORKER_METRIC_DEFINITIONS,
@@ -161,8 +184,20 @@ export function composeMetricsRuntime(
         definitions.push(
           eraseCollector(createSharedStateCollector(spec.database, timing)),
         )
+      if (spec.host?.sandbox)
+        definitions.push(
+          eraseCollector(createHostSandboxCollector(spec.host.sandbox, timing)),
+        )
+      if (spec.host?.network)
+        definitions.push(
+          eraseCollector(createHostNetworkCollector(spec.host.network, timing)),
+        )
       processSources =
-        spec.processSources ?? nodeProcessSources(spec.workerLoops ?? {})
+        spec.processSources ??
+        nodeProcessSources(
+          spec.workerLoops ?? {},
+          spec.host?.maintenanceAgeSeconds,
+        )
       definitions.push(
         eraseCollector(createProcessCollector(processSources, timing)),
       )
@@ -216,6 +251,8 @@ export function composeMetricsRuntime(
     return {
       http: httpMetrics.http,
       admission: httpMetrics.admission,
+      sandbox: hostObservers.sandbox,
+      maintenance: hostObservers.maintenance,
       enabled: true,
       get listening() {
         return server.listening
