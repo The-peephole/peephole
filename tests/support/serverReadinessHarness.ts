@@ -10,6 +10,7 @@ import { accessSync, constants } from "node:fs"
 import { request as httpRequest } from "node:http"
 import path from "node:path"
 
+import { runscListProvesNoContainers } from "./m12CombinedSafety"
 import { realServerCrashEnabled } from "./serverCrashHarness"
 
 /** Extra exact-"1" gate: approving the B2 crash run never implies this one. */
@@ -385,11 +386,78 @@ export type ResidueCounts = Record<
   number | null
 >
 
+export type ServerExit = {
+  code: number | null
+  signal: NodeJS.Signals | null
+}
+
+/**
+ * Number of containers in a runsc root, or null when that cannot be proven.
+ * Zero is accepted only through the combined harness contract
+ * (runscListProvesNoContainers): a successful, non-timed-out `runsc list
+ * --format=json` whose stdout is a valid JSON `[]` or `null`. Empty output,
+ * malformed JSON, any other shape, a failed or timed-out command is unknown
+ * (null), never zero.
+ */
+export function runscContainerCount(result: {
+  exitCode: number | null
+  timedOut: boolean
+  stdout: string
+}): number | null {
+  if (runscListProvesNoContainers(result)) return 0
+  if (result.exitCode !== 0 || result.timedOut) return null
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(result.stdout)
+  } catch {
+    return null
+  }
+  return Array.isArray(parsed) ? parsed.length : null
+}
+
+export interface CleanupInput {
+  /** False: the server's identity could not be re-proven, so nothing was signalled. */
+  stopVerified: boolean
+  /** null: the server did not exit within the allowed time. */
+  exit: ServerExit | null
+  residue: ResidueCounts
+}
+
+/** Shared by R2 and R3: a server that was not provably stopped, did not exit
+ * cleanly, left a resource, or whose resource state is unknown is never PASS. */
+export function classifyCleanup(
+  prefix: "R2" | "R3",
+  input: CleanupInput,
+): Classified {
+  if (!input.stopVerified) return inconclusive(`${prefix}_STOP_UNVERIFIED`)
+  if (input.exit === null) return inconclusive(`${prefix}_EXIT_TIMEOUT`)
+  if (input.exit.code !== 0 || input.exit.signal !== null)
+    return fail(`${prefix}_EXIT_NOT_CLEAN`)
+  const counts = Object.values(input.residue)
+  if (counts.some((n) => n === null))
+    return inconclusive(`${prefix}_RESIDUE_UNKNOWN`)
+  if (counts.some((n) => n !== 0)) return fail(`${prefix}_RESIDUE`)
+  return pass(`${prefix}_CLEANUP_CLEAN`)
+}
+
+/** R2's final verdict. A readiness observation that is not PASS is returned
+ * as it is: later cleanup problems never replace or hide it (they are
+ * recorded separately). Only an observed PASS can be downgraded by cleanup. */
+export function classifyR2Final(input: {
+  observation: Classified
+  cleanup: Classified
+}): Classified {
+  if (input.observation.verdict !== "PASS") return input.observation
+  if (input.cleanup.verdict !== "PASS") return input.cleanup
+  return input.observation
+}
+
 export interface R3Input {
   stdoutLines: readonly string[]
   requests: readonly R3Request[]
+  stopVerified: boolean
   /** null: the server did not exit within the allowed time. */
-  exit: { code: number | null; signal: NodeJS.Signals | null } | null
+  exit: ServerExit | null
   residue: ResidueCounts
 }
 
@@ -434,15 +502,8 @@ export function classifyR3(input: R3Input): R3Result {
   if (afterLog.some((r) => r.outcome.kind === "timeout"))
     return done(inconclusive("R3_REQUEST_TIMEOUT"))
 
-  if (input.exit === null) return done(inconclusive("R3_EXIT_TIMEOUT"))
-  if (input.exit.code !== 0 || input.exit.signal !== null)
-    return done(fail("R3_EXIT_NOT_CLEAN"))
-
-  const counts = Object.values(input.residue)
-  if (counts.some((n) => n === null))
-    return done(inconclusive("R3_RESIDUE_UNKNOWN"))
-  if (counts.some((n) => n !== 0)) return done(fail("R3_RESIDUE"))
-  return done(pass("R3_SHUTDOWN_CLEAN"))
+  const cleanup = classifyCleanup("R3", input)
+  return done(cleanup.verdict === "PASS" ? pass("R3_SHUTDOWN_CLEAN") : cleanup)
 }
 
 // ------------------------------------------------------------- Child PATH
@@ -494,6 +555,8 @@ export interface ReadinessEvidence {
   schema: "peephole-b2-server-readiness/v1"
   scenario: ReadinessScenario
   verdict: Verdict | "NOT_RUN"
+  /** R2 reports its observation, its cleanup and the final verdict separately. */
+  stage?: "OBSERVATION" | "CLEANUP" | "FINAL"
   code: string
   sourceSha: string
   detail?: Record<string, number | null | "OBSERVED" | "NOT_OBSERVED">

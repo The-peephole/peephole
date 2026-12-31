@@ -70,8 +70,10 @@ import {
   childPathWith,
   classifyDiskCondition,
   classifyR0,
+  classifyCleanup,
   classifyR1,
   classifyR2,
+  classifyR2Final,
   classifyR3,
   computeDiskReserve,
   findRunscDirectory,
@@ -79,6 +81,7 @@ import {
   hasShutdownReadinessLine,
   probeEndpoint,
   realServerReadinessEnabled,
+  runscContainerCount,
   type Classified,
   type DiskSnapshot,
   type ProbeOutcome,
@@ -86,6 +89,7 @@ import {
   type ReadinessEvidence,
   type ReadinessScenario,
   type ResidueCounts,
+  type ServerExit,
 } from "./support/serverReadinessHarness"
 
 const ENTRY = path.resolve("services/production/server.ts")
@@ -114,15 +118,17 @@ function runscContainers(runscRoot: string): Promise<number | null> {
       ["--root", runscRoot, "list", "--format", "json"],
       { timeout: 15_000, maxBuffer: 1024 * 1024 },
       (error, stdout) => {
+        // A failed or timed-out command is unknown, never zero. The output of a
+        // successful one is judged by the shared contract: empty or malformed
+        // output is not "no containers".
         if (error) return resolve(null)
-        try {
-          const parsed: unknown = JSON.parse(stdout.toString() || "null")
-          resolve(
-            parsed === null ? 0 : Array.isArray(parsed) ? parsed.length : null,
-          )
-        } catch {
-          resolve(null)
-        }
+        resolve(
+          runscContainerCount({
+            exitCode: 0,
+            timedOut: false,
+            stdout: stdout.toString(),
+          }),
+        )
       },
     )
   })
@@ -251,6 +257,70 @@ describe.skipIf(!realServerReadinessEnabled(process.env))(
           rules: 0,
         })
 
+        // One audit for R3 and R2. Anything that cannot be read is null (never
+        // zero): entries are counted against the idle baseline of the running
+        // server, mounts and network objects against the pre-start baseline.
+        const entryRoots = [
+          roots.bundlesDir,
+          roots.networkLeaseDir,
+          roots.generatedSecretRoot,
+          roots.databaseCredentialRoot,
+          roots.userEnvironmentRoot,
+        ] as const
+        const idleEntryCounts = () => Promise.all(entryRoots.map(entryCount))
+        const attempt = async <T>(
+          read: () => Promise<T>,
+        ): Promise<T | null> => {
+          try {
+            return await read()
+          } catch {
+            return null
+          }
+        }
+        const auditResidue = async (
+          idle: ReadonlyArray<number | null>,
+        ): Promise<ResidueCounts> => {
+          const delta = async (index: number) => {
+            const before = idle[index] ?? null
+            const now = await entryCount(entryRoots[index] as string)
+            return now === null || before === null
+              ? null
+              : Math.max(0, now - before)
+          }
+          const mounts = await attempt(async () => {
+            const info = await readFile("/proc/self/mountinfo", "utf8")
+            return runDirectories.flatMap((root) => mountsWithin(root, info))
+          })
+          const network = await attempt(() =>
+            networkState(linuxResourceAuditOperations),
+          )
+          return {
+            bundles: await delta(0),
+            networkLeases: await delta(1),
+            generatedSecrets: await delta(2),
+            databaseCredentials: await delta(3),
+            userEnvironment: await delta(4),
+            containers: await runscContainers(roots.runscRoot),
+            newMounts:
+              mounts === null
+                ? null
+                : mounts.filter((mount) => !baselineMounts.has(mount)).length,
+            namespaces: network?.namespaces ?? null,
+            links: network?.links ?? null,
+            firewallRules: network?.rules ?? null,
+          }
+        }
+        /** A stop whose identity cannot be re-proven signals nothing: not verified. */
+        const stopServer = async (
+          server: OwnedServer,
+        ): Promise<{ verified: boolean; exit: ServerExit | null }> => {
+          try {
+            return { verified: true, exit: await stopOwnedServer(server) }
+          } catch {
+            return { verified: false, exit: null }
+          }
+        }
+
         const ports: ServerPorts = {
           api: await freeLoopbackPort(),
           artifact: await freeLoopbackPort(),
@@ -270,6 +340,7 @@ describe.skipIf(!realServerReadinessEnabled(process.env))(
           verdict: ReadinessEvidence["verdict"],
           code: string,
           detail?: ReadinessEvidence["detail"],
+          stage?: ReadinessEvidence["stage"],
         ): void => {
           process.stdout.write(
             `${formatReadinessEvidence(
@@ -277,6 +348,7 @@ describe.skipIf(!realServerReadinessEnabled(process.env))(
                 schema: "peephole-b2-server-readiness/v1",
                 scenario,
                 verdict,
+                ...(stage ? { stage } : {}),
                 code,
                 sourceSha,
                 ...(detail ? { detail } : {}),
@@ -290,9 +362,10 @@ describe.skipIf(!realServerReadinessEnabled(process.env))(
           scenario: ReadinessScenario,
           result: Classified,
           detail?: ReadinessEvidence["detail"],
+          stage?: ReadinessEvidence["stage"],
         ): void => {
           done.add(scenario)
-          emit(scenario, result.verdict, result.code, detail)
+          emit(scenario, result.verdict, result.code, detail, stage)
           if (result.verdict === "PASS") return
           for (const rest of ORDER)
             if (!done.has(rest))
@@ -410,22 +483,20 @@ describe.skipIf(!realServerReadinessEnabled(process.env))(
             code: "R3_NOT_READY_BEFORE",
           })
         // Idle baseline: what a ready, idle server legitimately keeps in its roots.
-        const entryRoots = [
-          roots.bundlesDir,
-          roots.networkLeaseDir,
-          roots.generatedSecretRoot,
-          roots.databaseCredentialRoot,
-          roots.userEnvironmentRoot,
-        ] as const
-        const idleEntries = await Promise.all(entryRoots.map(entryCount))
+        const idleEntries = await idleEntryCounts()
         const requests: R3Request[] = []
         let exited = false
         void serverA.exited.then(() => {
           exited = true
         })
-        const stopping = stopOwnedServer(serverA)
+        // An unprovable identity sends no signal, so nothing will drain: stop probing.
+        let stopUnverified = false
+        const stopping = stopServer(serverA).then((result) => {
+          stopUnverified = !result.verified
+          return result
+        })
         const drainDeadline = Date.now() + 120_000
-        while (!exited && Date.now() < drainDeadline) {
+        while (!exited && !stopUnverified && Date.now() < drainDeadline) {
           // Flag before the request starts: only requests that began after the
           // harness saw the transition line are held to "never ready".
           const afterShutdownLog = hasShutdownReadinessLine(serverA.stdoutLines)
@@ -435,45 +506,13 @@ describe.skipIf(!realServerReadinessEnabled(process.env))(
           })
           await sleep(10)
         }
-        const exit = await stopping
-        const delta = async (directory: string, idle: number | null) => {
-          const now = await entryCount(directory)
-          return now === null || idle === null ? null : Math.max(0, now - idle)
-        }
-        const info = await readFile("/proc/self/mountinfo", "utf8")
-        const mountsNow = runDirectories.flatMap((root) =>
-          mountsWithin(root, info),
-        )
-        const network = await networkState(linuxResourceAuditOperations)
-        const residue: ResidueCounts = {
-          bundles: await delta(roots.bundlesDir, idleEntries[0] ?? null),
-          networkLeases: await delta(
-            roots.networkLeaseDir,
-            idleEntries[1] ?? null,
-          ),
-          generatedSecrets: await delta(
-            roots.generatedSecretRoot,
-            idleEntries[2] ?? null,
-          ),
-          databaseCredentials: await delta(
-            roots.databaseCredentialRoot,
-            idleEntries[3] ?? null,
-          ),
-          userEnvironment: await delta(
-            roots.userEnvironmentRoot,
-            idleEntries[4] ?? null,
-          ),
-          containers: await runscContainers(roots.runscRoot),
-          newMounts: mountsNow.filter((mount) => !baselineMounts.has(mount))
-            .length,
-          namespaces: network.namespaces,
-          links: network.links,
-          firewallRules: network.rules,
-        }
+        const stoppedA = await stopping
+        const residue = await auditResidue(idleEntries)
         const r3 = classifyR3({
           stdoutLines: [...serverA.stdoutLines],
           requests,
-          exit,
+          stopVerified: stoppedA.verified,
+          exit: stoppedA.exit,
           residue,
         })
         conclude("R3", r3, {
@@ -533,6 +572,7 @@ describe.skipIf(!realServerReadinessEnabled(process.env))(
             verdict: "INCONCLUSIVE",
             code: "R2_SERVER_NOT_STARTED",
           })
+        const idleEntriesB = await idleEntryCounts()
         const healthzB = await probe("/healthz")
         const samples: ProbeOutcome[] = []
         for (let index = 0; index < R2_SAMPLES; index += 1) {
@@ -554,11 +594,43 @@ describe.skipIf(!realServerReadinessEnabled(process.env))(
           minSamples: MIN_R2_SAMPLES,
           stdoutLines: [...serverB.stdoutLines],
         })
-        const exitB = await stopOwnedServer(serverB)
-        conclude("R2", r2, {
-          samples: samples.length,
-          serverExitCode: exitB?.code ?? null,
+        // The readiness observation is final at this point; cleanup is judged
+        // and recorded on its own and can never replace a failed observation.
+        const stoppedB = await stopServer(serverB)
+        const residueB = await auditResidue(idleEntriesB)
+        const cleanup = classifyCleanup("R2", {
+          stopVerified: stoppedB.verified,
+          exit: stoppedB.exit,
+          residue: residueB,
         })
+        emit(
+          "R2",
+          r2.verdict,
+          r2.code,
+          { samples: samples.length },
+          "OBSERVATION",
+        )
+        emit(
+          "R2",
+          cleanup.verdict,
+          cleanup.code,
+          {
+            serverExitCode: stoppedB.exit?.code ?? null,
+            serverExitBySignal: stoppedB.exit
+              ? stoppedB.exit.signal === null
+                ? 0
+                : 1
+              : null,
+            ...residueB,
+          },
+          "CLEANUP",
+        )
+        conclude(
+          "R2",
+          classifyR2Final({ observation: r2, cleanup }),
+          { samples: samples.length },
+          "FINAL",
+        )
       },
       25 * 60_000,
     )

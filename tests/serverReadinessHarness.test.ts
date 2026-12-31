@@ -18,7 +18,9 @@ import {
   classifyDiskCondition,
   classifyR0,
   classifyR1,
+  classifyCleanup,
   classifyR2,
+  classifyR2Final,
   classifyR3,
   computeDiskReserve,
   diskConditions,
@@ -30,6 +32,7 @@ import {
   parseReadinessLine,
   probeEndpoint,
   readinessTimeline,
+  runscContainerCount,
   realServerReadinessEnabled,
   type DiskSnapshot,
   type ProbeOutcome,
@@ -542,6 +545,7 @@ describe("R3 verdict", () => {
       request(true, notReady),
       request(true, { kind: "closed", reason: "refused" }),
     ],
+    stopVerified: true,
     exit: { code: 0, signal: null } as const,
     residue: cleanResidue,
   }
@@ -666,6 +670,184 @@ describe("R3 verdict", () => {
   })
 })
 
+describe("runsc container count (shared contract with the combined harness)", () => {
+  const ok = { exitCode: 0, timedOut: false }
+  it("counts zero only for a successful command with a valid JSON [] or null", () => {
+    expect(runscContainerCount({ ...ok, stdout: "[]\n" })).toBe(0)
+    expect(runscContainerCount({ ...ok, stdout: "null\n" })).toBe(0)
+    expect(runscContainerCount({ ...ok, stdout: " [ ] " })).toBe(0)
+  })
+  it("never treats empty output, whitespace or malformed JSON as zero", () => {
+    // the defect: stdout || "null" turned an empty output into "no containers"
+    for (const stdout of [
+      "",
+      " ",
+      "\n",
+      "[",
+      "nul",
+      "null null",
+      "{",
+      "undefined",
+      "[]]",
+    ])
+      expect(runscContainerCount({ ...ok, stdout })).toBeNull()
+  })
+  it("never treats a failed or timed-out command as zero, even with a clean-looking output", () => {
+    for (const bad of [
+      { exitCode: 1, timedOut: false },
+      { exitCode: null, timedOut: false },
+      { exitCode: 0, timedOut: true },
+    ]) {
+      expect(runscContainerCount({ ...bad, stdout: "[]" })).toBeNull()
+      expect(runscContainerCount({ ...bad, stdout: "null" })).toBeNull()
+      expect(runscContainerCount({ ...bad, stdout: '[{"id":"a"}]' })).toBeNull()
+    }
+  })
+  it("counts a non-empty array and rejects other shapes", () => {
+    expect(
+      runscContainerCount({ ...ok, stdout: '[{"id":"a"},{"id":"b"}]' }),
+    ).toBe(2)
+    for (const stdout of ["{}", '{"id":"a"}', "0", '"[]"', "true"])
+      expect(runscContainerCount({ ...ok, stdout })).toBeNull()
+  })
+  it("a count of unknown makes the residue unknown, which is never PASS", () => {
+    expect(
+      classifyCleanup("R2", {
+        stopVerified: true,
+        exit: { code: 0, signal: null },
+        residue: {
+          ...cleanResidue,
+          containers: runscContainerCount({ ...ok, stdout: "" }),
+        },
+      }),
+    ).toEqual({ verdict: "INCONCLUSIVE", code: "R2_RESIDUE_UNKNOWN" })
+  })
+})
+
+describe("cleanup (shared by R2 and R3)", () => {
+  const input = {
+    stopVerified: true,
+    exit: { code: 0, signal: null } as const,
+    residue: cleanResidue,
+  }
+  it("passes only for a verified stop, a clean exit and zero residue", () => {
+    expect(classifyCleanup("R2", input)).toEqual({
+      verdict: "PASS",
+      code: "R2_CLEANUP_CLEAN",
+    })
+    expect(classifyCleanup("R3", input)).toEqual({
+      verdict: "PASS",
+      code: "R3_CLEANUP_CLEAN",
+    })
+  })
+  it("an unproven identity or an exit timeout is INCONCLUSIVE", () => {
+    expect(classifyCleanup("R2", { ...input, stopVerified: false })).toEqual({
+      verdict: "INCONCLUSIVE",
+      code: "R2_STOP_UNVERIFIED",
+    })
+    expect(classifyCleanup("R2", { ...input, exit: null })).toEqual({
+      verdict: "INCONCLUSIVE",
+      code: "R2_EXIT_TIMEOUT",
+    })
+  })
+  it("an unverified stop outranks everything else (nothing was signalled, so nothing is known)", () => {
+    expect(
+      classifyCleanup("R2", {
+        stopVerified: false,
+        exit: { code: 9, signal: null },
+        residue: { ...cleanResidue, containers: 3 },
+      }).code,
+    ).toBe("R2_STOP_UNVERIFIED")
+  })
+  it("an unclean exit or any residue is FAIL; unknown residue is INCONCLUSIVE", () => {
+    for (const exit of [
+      { code: 1, signal: null },
+      { code: null, signal: "SIGKILL" as const },
+      { code: 0, signal: "SIGTERM" as const },
+    ])
+      expect(classifyCleanup("R2", { ...input, exit })).toEqual({
+        verdict: "FAIL",
+        code: "R2_EXIT_NOT_CLEAN",
+      })
+    for (const key of Object.keys(cleanResidue) as Array<
+      keyof typeof cleanResidue
+    >) {
+      expect(
+        classifyCleanup("R2", {
+          ...input,
+          residue: { ...cleanResidue, [key]: 1 },
+        }),
+      ).toEqual({ verdict: "FAIL", code: "R2_RESIDUE" })
+      expect(
+        classifyCleanup("R2", {
+          ...input,
+          residue: { ...cleanResidue, [key]: null },
+        }),
+      ).toEqual({ verdict: "INCONCLUSIVE", code: "R2_RESIDUE_UNKNOWN" })
+    }
+  })
+})
+
+describe("R2 final verdict", () => {
+  const passObservation = {
+    verdict: "PASS",
+    code: "R2_NOT_READY_DISK",
+  } as const
+  const cleanPass = { verdict: "PASS", code: "R2_CLEANUP_CLEAN" } as const
+  it("is PASS only when the observation and the cleanup both pass", () => {
+    expect(
+      classifyR2Final({ observation: passObservation, cleanup: cleanPass }),
+    ).toEqual(passObservation)
+  })
+  it("a failed cleanup downgrades an observed PASS to the cleanup result", () => {
+    for (const cleanup of [
+      { verdict: "FAIL", code: "R2_EXIT_NOT_CLEAN" },
+      { verdict: "FAIL", code: "R2_RESIDUE" },
+      { verdict: "INCONCLUSIVE", code: "R2_STOP_UNVERIFIED" },
+      { verdict: "INCONCLUSIVE", code: "R2_RESIDUE_UNKNOWN" },
+    ] as const)
+      expect(
+        classifyR2Final({ observation: passObservation, cleanup }),
+      ).toEqual(cleanup)
+  })
+  it("never lets cleanup hide an observed readiness failure or an inconclusive observation", () => {
+    for (const observation of [
+      { verdict: "FAIL", code: "R2_NOT_503" },
+      { verdict: "FAIL", code: "R2_WAS_READY" },
+      { verdict: "INCONCLUSIVE", code: "DISK_FREE_SPACE_MOVED" },
+    ] as const)
+      for (const cleanup of [
+        cleanPass,
+        { verdict: "FAIL", code: "R2_RESIDUE" },
+        { verdict: "INCONCLUSIVE", code: "R2_STOP_UNVERIFIED" },
+      ] as const)
+        expect(classifyR2Final({ observation, cleanup })).toEqual(observation)
+  })
+})
+
+describe("R3 stop verification", () => {
+  it("an unprovable stop is INCONCLUSIVE, but never hides an earlier readiness failure", () => {
+    const lines = [READY_LINE, SHUTDOWN_LINE, SIGTERM_LOG_LINE]
+    const good = {
+      stdoutLines: lines,
+      requests: [],
+      stopVerified: false,
+      exit: null,
+      residue: cleanResidue,
+    }
+    expect(classifyR3(good)).toMatchObject({
+      verdict: "INCONCLUSIVE",
+      code: "R3_STOP_UNVERIFIED",
+    })
+    expect(
+      classifyR3({
+        ...good,
+        requests: [{ afterShutdownLog: true, outcome: ready }],
+      }),
+    ).toMatchObject({ verdict: "FAIL", code: "R3_READY_AFTER_SHUTDOWN" })
+  })
+})
+
 describe("probeEndpoint (loopback only)", () => {
   let server: Server | undefined
   afterEach(async () => {
@@ -777,6 +959,16 @@ describe("evidence", () => {
     expect(formatReadinessEvidence(evidence, ["secret-value"])).toBe(
       `[b2-server-readiness-evidence] ${JSON.stringify(evidence)}`,
     )
+  })
+  it("carries the optional stage for R2's observation, cleanup and final lines", () => {
+    const line = formatReadinessEvidence(
+      { ...evidence, scenario: "R2", stage: "CLEANUP" },
+      [],
+    )
+    expect(JSON.parse(line.slice(line.indexOf("{")))).toMatchObject({
+      scenario: "R2",
+      stage: "CLEANUP",
+    })
   })
   it("refuses sensitive values, free-text codes, a bad sha and odd detail keys", () => {
     expect(() => formatReadinessEvidence(evidence, ["R3_SHUTDOWN"])).toThrow(

@@ -724,6 +724,14 @@ tenant database is used.
 never changes it. If the server does not reach listening, R0 is INCONCLUSIVE with a fixed code
 (`SERVER_EXITED_BEFORE_LISTENING`, `SERVER_NOT_LISTENING`, `RUNSC_NOT_ON_PATH`, ...), not FAIL.
 
+R2 and R3 share one cleanup judgement: the server must be stopped with a re-verified identity (otherwise INCONCLUSIVE,
+nothing is signalled), exit with code 0 and no signal (otherwise FAIL), and leave no test-owned resource (entries beyond the idle
+baseline, containers, new mounts, netns, links, firewall rules). Any resource state that cannot be read, including an empty or
+malformed `runsc list` output, is unknown and never counts as zero; only a successful command with a valid JSON `[]` or `null`
+proves no containers (the same contract as the combined harness). R2 writes three evidence lines, `OBSERVATION`, `CLEANUP` and
+`FINAL`: a readiness failure or inconclusive observation is the final result as it is, and a later cleanup problem is recorded
+but never replaces it; only an observed PASS can be downgraded by cleanup.
+
 Evidence lines are `[b2-server-readiness-evidence] {...}` with fixed codes and counters only; no log line,
 path, size or secret is written. Not covered: worker-heartbeat staleness, a stuck maintenance tick and a hung
 check (they cannot be induced safely without a product hook), the held-lease drain window and the busy-lease
