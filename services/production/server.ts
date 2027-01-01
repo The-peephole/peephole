@@ -207,7 +207,10 @@ async function main(): Promise<void> {
     artifactSigner: routing.artifactHost,
     quotaProvider: previewQuota,
     controlPlane: { runnerVersion: "production-2" },
+    queue: { singleflight: productionConfig.queueSingleflight },
   })
+  if (productionConfig.queueSingleflight)
+    console.log("[peephole] queue singleflight arbitration is on")
   const backendQueue = new InMemoryBackendRuntimeQueue()
   const backendControlPlane = new BackendRuntimeControlPlane(
     backendPlanResolver,
