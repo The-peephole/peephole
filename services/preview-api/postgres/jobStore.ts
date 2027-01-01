@@ -63,7 +63,6 @@ const LEASE_FENCE_SQL = `
     AND lease_owner = $2
     AND attempts = $3
     AND lease_expires_at > clock_timestamp()
-  FOR SHARE
 `
 
 export class PostgresPreviewJobStore implements PreviewJobStore {
