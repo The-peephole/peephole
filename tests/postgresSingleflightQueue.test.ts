@@ -358,6 +358,59 @@ describeWithPostgres(
       expect(idOf(await on.lease("w-on3", new Date(), 60_000))).toBe(third)
     })
 
+    it("switching ON -> OFF after claimed jobs were released or cancelled: no claim survives, and the OFF workers lease the same key together without any unique violation", async () => {
+      for (const how of ["release", "cancel"] as const) {
+        await database.query("DELETE FROM peephole_preview_jobs")
+        const key = newKey()
+        const first = await queued(key, 3000)
+        const second = await queued(key, 2000)
+        // ON: each is leased as the leader in turn (claimed), then given up
+        const l1 = await on.lease("w-on-1", new Date(), 60_000)
+        expect(idOf(l1)).toBe(first)
+        expect((await state(first))?.singleflight_key).toBe(key)
+        if (how === "release")
+          expect(await on.release(first, "w-on-1", new Date(), 1)).toBe(true)
+        else await on.cancel(first)
+        expect((await state(first))?.singleflight_key).toBeNull()
+        const l2 = await on.lease("w-on-2", new Date(), 60_000)
+        expect(idOf(l2)).toBe(how === "release" ? first : second)
+        const second2 = idOf(l2) as string
+        if (how === "release")
+          expect(await on.release(second2, "w-on-2", new Date(), 2)).toBe(true)
+        else await on.cancel(second2)
+        expect((await state(second2))?.singleflight_key).toBeNull()
+        if (how === "cancel") continue // nothing left to lease: the cancelled rows are final
+        // OFF: both released rows are leased at the same moment by two workers
+        const [a, b] = await Promise.all([
+          off.lease("w-off-1", new Date(), 60_000),
+          off.lease("w-off-2", new Date(), 60_000),
+        ])
+        expect([idOf(a), idOf(b)].sort()).toEqual([first, second].sort())
+        expect(await leasedCount(key)).toBe(2)
+        const claims = await database.query<{
+          singleflight_key: string | null
+        }>("SELECT singleflight_key FROM peephole_preview_queue")
+        expect(claims.rows.every((r) => r.singleflight_key === null)).toBe(true)
+      }
+    })
+
+    it("a claimed expired leader recovered by an OFF worker keeps exactly its own claim; when it is given up the claim is gone and ON workers proceed", async () => {
+      const key = newKey()
+      const lead = await queued(key, 3000)
+      const fol = await queued(key, 2000)
+      await on.lease("w-on", new Date(), 60_000)
+      await expire(lead)
+      const recovered = await off.lease("w-off", new Date(), 60_000)
+      expect(idOf(recovered)).toBe(lead)
+      expect((await state(lead))?.singleflight_key).toBe(key)
+      expect(await on.lease("w-on-2", new Date(), 60_000)).toBeNull() // still held, follower waits
+      expect(await off.release(lead, "w-off", new Date(), 2)).toBe(true)
+      expect((await state(lead))?.singleflight_key).toBeNull()
+      // the released leader is the oldest runnable row again and leads; the follower keeps waiting behind it
+      expect(idOf(await on.lease("w-on-3", new Date(), 60_000))).toBe(lead)
+      expect(await state(fol)).toMatchObject({ status: "queued", attempts: 0 })
+    })
+
     it("a payload without a well-formed cache key is never held back and never claims", async () => {
       for (const bad of ["not-a-key", "A".repeat(64), "a".repeat(63)]) {
         await database.query("DELETE FROM peephole_preview_jobs")
