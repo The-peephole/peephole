@@ -40,7 +40,9 @@ export function composePostgresControlPlane(
   const artifacts = new PostgresPreviewArtifactCache(options.database)
   const controlPlane = new PreviewControlPlane(
     options.planResolver,
-    new PostgresPreviewJobStore(options.database),
+    new PostgresPreviewJobStore(options.database, {
+      publishMappingAtomically: true,
+    }),
     queue,
     artifacts,
     options.artifactSigner,
