@@ -373,10 +373,10 @@ describeWithPostgres(
         else await on.cancel(first)
         expect((await state(first))?.singleflight_key).toBeNull()
         const l2 = await on.lease("w-on-2", new Date(), 60_000)
-        expect(idOf(l2)).toBe(how === "release" ? first : second)
-        const second2 = idOf(l2) as string
+        expect(idOf(l2)).toBe(second) // the first was given up just now: the second, available earlier, is the oldest runnable row
+        const second2 = second
         if (how === "release")
-          expect(await on.release(second2, "w-on-2", new Date(), 2)).toBe(true)
+          expect(await on.release(second2, "w-on-2", new Date(), 1)).toBe(true)
         else await on.cancel(second2)
         expect((await state(second2))?.singleflight_key).toBeNull()
         if (how === "cancel") continue // nothing left to lease: the cancelled rows are final
@@ -406,9 +406,10 @@ describeWithPostgres(
       expect(await on.lease("w-on-2", new Date(), 60_000)).toBeNull() // still held, follower waits
       expect(await off.release(lead, "w-off", new Date(), 2)).toBe(true)
       expect((await state(lead))?.singleflight_key).toBeNull()
-      // the released leader is the oldest runnable row again and leads; the follower keeps waiting behind it
-      expect(idOf(await on.lease("w-on-3", new Date(), 60_000))).toBe(lead)
-      expect(await state(fol)).toMatchObject({ status: "queued", attempts: 0 })
+      // the key is free again: the oldest runnable row leads, the released leader waits behind it
+      expect(idOf(await on.lease("w-on-3", new Date(), 60_000))).toBe(fol) // the follower became available earlier than the release
+      expect(await state(lead)).toMatchObject({ status: "queued", attempts: 2 })
+      expect(await on.lease("w-on-4", new Date(), 60_000)).toBeNull()
     })
 
     it("a payload without a well-formed cache key is never held back and never claims", async () => {
