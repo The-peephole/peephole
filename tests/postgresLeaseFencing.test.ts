@@ -228,6 +228,8 @@ describeWithPostgres(
         control.complete(id, "artifact-late", a.fence),
       ).rejects.toBeInstanceOf(LeaseLostError)
       expect(await status(id)).toBe("publishing")
+      // (the first job's expired row would be the oldest runnable row: remove it so the next lease is the new job)
+      await pool.query("DELETE FROM peephole_preview_jobs WHERE id = $1", [id])
       // a live lease publishes even though the control plane's own clock is two hours ahead
       const other = await admit()
       const o = await leaseOf("worker-o", other.id)
