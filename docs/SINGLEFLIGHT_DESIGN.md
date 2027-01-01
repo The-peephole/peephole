@@ -174,14 +174,14 @@ Admission, quota, idempotency, artifact signing per job id, sandbox/mount/loop/n
 Reused unchanged: `worker_phase_duration_seconds{phase="build"}` count (builds that ended), `worker_sandbox_allocation_seconds` count, `worker_cache_recheck_total{reused}`, `worker_queue_wait_seconds`, `preview_end_to_end_seconds`, `shared_queue_*`, `host_sandbox_admission_total`.
 Planned later, **after** the core implementation, as a separate step (562 -> 565, cap 600): `shared_executing_duplicate_jobs` and `shared_executing_duplicate_keys` (jobs beyond `queued` sharing a key; expected 0 with the feature on) and `shared_queue_blocked_same_key` (runnable rows held back by a live sibling). Why: `shared_inflight_duplicate_jobs/keys` count queued followers too and will stay above 0 by design. Alternative without new series: count builds versus distinct keys in the load generator's log (no live signal). No schema change beyond migration 006.
 
-## 8. Implementation stages (each its own Draft PR) and merge order
-- **#118** lease-attempt fencing and atomic ready + mapping publication (independent).
-- **#114** characterization tests of the job-state protections (no code change; independent).
-- **#115** migration 006: claim column, shape CHECK, partial unique index **and the claim-clearing trigger**, helpers, real-PostgreSQL schema tests.
-- **#116** lease arbitration behind `PEEPHOLE_QUEUE_SINGLEFLIGHT` (default off), stacked on #115.
-- **#121** integration verification tree (merge of the four plus an end-to-end test with two worker loops; the test can be submitted on its own afterwards).
-Recommended merge order: **#118, #114, #115, #116**, then the end-to-end test. The PostgreSQL job runs an explicit file list: each PR adds its own test files (the lines are placed so the list does not conflict).
-Later: metrics (3 series), real-host before/after measurement, then a decision on the default.
+## 8. Implementation stages (all merged to main, in this order)
+- **#118** (`814c8b6`) lease-attempt fencing and atomic ready + mapping publication. Its review found a further defect that is fixed in the same PR: a run that ended because its lease was lost returned normally, and the worker loop acknowledged it; an acknowledge by owner and attempt deletes the queue row **even when the lease has expired**, so an unfinished job could never be recovered. Now `worker.run` reports `lease_lost`, the loop leaves the queue row untouched, and `job_failed` is logged only after the fence has accepted the failure update (a rejected one is not a failure of this attempt). Reproduced on real PostgreSQL before the fix (`tests/postgresLeaseLossLoop.test.ts`); the test fails without the loop change.
+- **#114** (`aee2857`) characterization tests of the job-state protections (no code change).
+- **#115** (`d6c4e0a`) migration 006: claim column, shape CHECK, partial unique index and the claim-clearing trigger, real-PostgreSQL schema tests.
+- **#116** (`4bc62db`) lease arbitration behind `PEEPHOLE_QUEUE_SINGLEFLIGHT` (default off).
+- **#122** (`9e22402`) end-to-end test with two worker loops (the verification tree #121 was closed).
+The PostgreSQL job runs an explicit file list: each PR registers its own test files.
+Next: metrics (3 series), real-host before/after measurement, then a decision on the default (it stays off).
 
 ## 9. Tests
 Portable: OFF statement equals the pre-feature statement; ON statement shape; retry once only on the claim index; flag parsing; migration text additive and the trigger present; fence plumbing (every change carries the lease; a lost lease stops the run quietly, destroys the workspace and sends no failure; atomic vs non-atomic cache path; the loop passes the real attempt).
