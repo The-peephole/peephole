@@ -47,24 +47,7 @@ function leaseStatement(singleflight: boolean): string {
               THEN queue.payload->>'cacheKey'
             END AS claim_key`
     : ""
-  const siblingFilter = singleflight
-    ? `
-          AND NOT (
-            queue.payload->>'cacheKey' ~ '^[0-9a-f]{64}$'
-            AND EXISTS (
-              SELECT 1
-              FROM peephole_preview_queue AS sibling
-              WHERE sibling.job_id <> queue.job_id
-                AND sibling.status = 'leased'
-                AND sibling.payload->>'cacheKey' = queue.payload->>'cacheKey'
-                AND (
-                  sibling.lease_expires_at > lease_clock.lease_now
-                  OR queue.status = 'queued'
-                  OR sibling.singleflight_key = queue.payload->>'cacheKey'
-                )
-            )
-          )`
-    : ""
+  const siblingFilter = ""
   // the runnable condition: unchanged text when off; parenthesised as a whole when a further AND follows
   const runnable = singleflight
     ? `(
