@@ -5,9 +5,11 @@ import {
   terminalTransitionOf,
   type PreviewJobStore,
   type PreviewJobTerminalObserver,
+  type PreviewJobUpdateOptions,
   type StoredPreviewJob,
 } from "../ports"
-import { PreviewControlError } from "../errors"
+import { LeaseLostError, PreviewControlError } from "../errors"
+import { upsertArtifactMapping } from "./artifactCache"
 import type { PostgresDatabase, SqlExecutor } from "./database"
 
 interface PreviewJobRow extends QueryResultRow {
@@ -37,8 +39,42 @@ const SELECT_JOB = `
   FROM peephole_preview_jobs
 `
 
+export interface PostgresPreviewJobStoreOptions {
+  /**
+   * Publish the cache mapping of a finished build in the same transaction as the job's `ready` transition
+   * (`update` option `publishMapping`). Only for a composition whose artifact cache is the PostgreSQL one in
+   * the same database (see compose.ts); the job and its mapping then appear together or not at all.
+   */
+  readonly publishMappingAtomically?: boolean
+}
+
+/**
+ * Lock order of every transaction that takes more than one of these rows, so no two can wait on each other:
+ *   1. the job's queue row (FOR SHARE, the lease fence),
+ *   2. the job row (FOR UPDATE),
+ *   3. the artifact mapping row (upsert).
+ * Other paths lock at most one of them, or create new rows (admission inserts the job, then its own new queue row).
+ */
+const LEASE_FENCE_SQL = `
+  SELECT 1
+  FROM peephole_preview_queue
+  WHERE job_id = $1
+    AND status = 'leased'
+    AND lease_owner = $2
+    AND attempts = $3
+    AND lease_expires_at > clock_timestamp()
+  FOR SHARE
+`
+
 export class PostgresPreviewJobStore implements PreviewJobStore {
-  constructor(private readonly database: PostgresDatabase) {}
+  readonly atomicMappingPublish: boolean
+
+  constructor(
+    private readonly database: PostgresDatabase,
+    options: PostgresPreviewJobStoreOptions = {},
+  ) {
+    this.atomicMappingPublish = options.publishMappingAtomically === true
+  }
 
   async get(jobId: string): Promise<StoredPreviewJob | null> {
     const result = await this.database.query<PreviewJobRow>(
@@ -145,11 +181,22 @@ export class PostgresPreviewJobStore implements PreviewJobStore {
     jobId: string,
     update: (current: StoredPreviewJob) => StoredPreviewJob,
     onTerminal?: PreviewJobTerminalObserver,
+    options: PreviewJobUpdateOptions = {},
   ): Promise<StoredPreviewJob> {
     let observed:
       { result: "ready" | "failed"; elapsedMs: number | undefined } | undefined
     const stored = await this.database.transaction(async (client) => {
       observed = undefined
+      if (options.fence) {
+        // FOR SHARE on the queue row: a recovery (UPDATE of that row) waits until this transaction ends, so
+        // either it comes first and this check fails, or this change comes first and the recovery then sees it.
+        const held = await client.query(LEASE_FENCE_SQL, [
+          jobId,
+          options.fence.workerId,
+          options.fence.attempt,
+        ])
+        if (held.rows.length === 0) throw new LeaseLostError()
+      }
       const selected = await client.query<PreviewJobRow>(
         `${SELECT_JOB} WHERE id = $1 FOR UPDATE`,
         [jobId],
@@ -177,6 +224,20 @@ export class PostgresPreviewJobStore implements PreviewJobStore {
       )
       if (result) {
         observed = { result, elapsedMs: persisted.elapsedMs }
+      }
+      // the mapping of the build is published with its ready transition, or neither happens (a failure here
+      // rolls the whole transaction back, including the job's transition and, through it, the observation)
+      if (
+        options.publishMapping &&
+        this.atomicMappingPublish &&
+        next.status === "ready"
+      ) {
+        await upsertArtifactMapping(
+          client,
+          options.publishMapping.cacheKey,
+          options.publishMapping.artifactId,
+          options.publishMapping.expiresAt,
+        )
       }
       return persisted.job
     })

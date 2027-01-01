@@ -11,6 +11,7 @@ import type {
   PreviewArtifactSigner,
   PreviewJobStore,
   PreviewJobTerminalObserver,
+  PreviewJobUpdateOptions,
   PreviewQueue,
   PreviewQuota,
   StoredPreviewJob,
@@ -103,9 +104,12 @@ export class InMemoryPreviewJobStore implements PreviewJobStore {
     jobId: string,
     update: (current: StoredPreviewJob) => StoredPreviewJob,
     onTerminal?: PreviewJobTerminalObserver,
+    // The in-memory queue has no leases or attempts: a fence cannot be checked here and is not (tests that need it use PostgreSQL).
+    options?: PreviewJobUpdateOptions,
   ): Promise<StoredPreviewJob> {
     const current = this.jobs.get(jobId)
 
+    void options
     if (!current) {
       throw new PreviewControlError("NOT_FOUND", "Preview job not found.", 404)
     }
