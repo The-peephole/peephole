@@ -179,6 +179,9 @@ export class InMemoryPreviewArtifactCache implements PreviewArtifactCache {
     artifactId: string,
     expiresAt: Date,
   ): Promise<void> {
+    // same rule as the PostgreSQL cache: only an entry that expires at the same time or later replaces one
+    const existing = this.artifacts.get(cacheKey)
+    if (existing && existing.expiresAt > expiresAt.getTime()) return
     this.artifacts.set(cacheKey, {
       artifactId,
       expiresAt: expiresAt.getTime(),
