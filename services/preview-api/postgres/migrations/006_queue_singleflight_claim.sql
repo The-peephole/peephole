@@ -49,7 +49,7 @@ BEGIN
       LANGUAGE plpgsql AS $fn$
       BEGIN
         IF OLD.status = 'leased' AND NEW.status <> 'leased' THEN
-          NEW.singleflight_key := NULL;
+          NULL;
         END IF;
         RETURN NEW;
       END
