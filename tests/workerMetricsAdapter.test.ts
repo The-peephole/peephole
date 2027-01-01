@@ -134,7 +134,7 @@ describe("catalogue", () => {
     // its three collectors); M5 adds the freshness of the two host collectors (12) and 36 host and
     // maintenance series, so the catalogue the code builds now is the M5 one. m4 is the recorded history.
     expect(m4).toBe(423)
-    expect(computeSeriesCount(collectorMetricDefinitions())).toBe(70 + 12)
+    expect(computeSeriesCount(collectorMetricDefinitions())).toBe(73 + 12)
     expect(computeSeriesCount(hostMetricDefinitions())).toBe(36)
     expect(m5).toBe((m4 ?? 0) + 12 + 36)
     expect(
@@ -145,7 +145,7 @@ describe("catalogue", () => {
         ...hostMetricDefinitions(),
         ...WORKER_METRIC_DEFINITIONS,
       ]),
-    ).toBe(471 + 37)
+    ).toBe(474 + 37)
     expect(m5).toBe(471)
     // M6 (as implemented): job duration 36 + lease recovery 1 + end-to-end latency 54 = 91 more
     expect(
@@ -157,8 +157,8 @@ describe("catalogue", () => {
         ...previewLatencyMetricDefinitions(),
         ...WORKER_METRIC_DEFINITIONS,
       ]),
-    ).toBe(562)
-    expect(m6).toBe(562)
+    ).toBe(565)
+    expect(m6).toBe(565)
     expect(computeSeriesCount(previewLatencyMetricDefinitions())).toBe(54)
     expect(cap).toBe(MAX_SERIES)
     expect(full).toBeLessThanOrEqual(MAX_SERIES)

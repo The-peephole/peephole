@@ -138,7 +138,7 @@ describe("host collectors and observers inside the metrics runtime", () => {
         ) === 1 &&
         t.includes("peephole_maintenance_tick_age_seconds"),
     )
-    expect(parseExposition(text)).toHaveLength(52)
+    expect(parseExposition(text)).toHaveLength(55)
     expect(valueOf(text, "peephole_host_sandbox_allocations")).toBe(3)
     expect(valueOf(text, "peephole_host_sandbox_reserved_outside_bytes")).toBe(
       4_096,
@@ -161,7 +161,7 @@ describe("host collectors and observers inside the metrics runtime", () => {
     }
     expect(
       text.split("\n").filter((l) => l !== "" && !l.startsWith("#")).length,
-    ).toBeLessThanOrEqual(562)
+    ).toBeLessThanOrEqual(565)
     expect(text).not.toContain("statfs failed")
   })
 

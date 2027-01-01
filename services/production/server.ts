@@ -306,6 +306,7 @@ async function main(): Promise<void> {
     // this process, the worker loop states). None exists when metrics are off.
     collectors: {
       database,
+      singleflight: productionConfig.queueSingleflight,
       readiness,
       workerLoops: {
         static: staticActivity,

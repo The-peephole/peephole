@@ -54,6 +54,9 @@ export const SHARED = {
   jobsActive: "peephole_shared_preview_jobs_active",
   duplicateJobs: "peephole_shared_inflight_duplicate_jobs",
   duplicateKeys: "peephole_shared_inflight_duplicate_keys",
+  executingDuplicateJobs: "peephole_shared_executing_duplicate_jobs",
+  executingDuplicateKeys: "peephole_shared_executing_duplicate_keys",
+  queueBlockedSameKey: "peephole_shared_queue_blocked_same_key",
   maxPerRequester: "peephole_shared_max_active_jobs_per_requester",
   cacheEntries: "peephole_shared_artifact_cache_entries",
   cacheExpiredUnpurged: "peephole_shared_artifact_cache_expired_unpurged",
@@ -69,7 +72,7 @@ export const READINESS_CHECK_OK = "peephole_readiness_check_ok"
 
 const family = { name: "family", values: QUEUE_FAMILIES }
 
-/** 70 series: 25 shared, 6 process, 15 worker loops, 6 readiness, 18 freshness. */
+/** 73 series: 28 shared, 6 process, 15 worker loops, 6 readiness, 18 freshness. */
 export function collectorMetricDefinitions(): readonly MetricDefinition[] {
   return Object.freeze([
     {
@@ -105,6 +108,21 @@ export function collectorMetricDefinitions(): readonly MetricDefinition[] {
       name: SHARED.duplicateKeys,
       type: "gauge",
       help: "Build cache keys shared by more than one active preview job.",
+    },
+    {
+      name: SHARED.executingDuplicateJobs,
+      type: "gauge",
+      help: "Jobs past queued beyond the first for the same build cache key: real duplicate execution, queued followers not counted.",
+    },
+    {
+      name: SHARED.executingDuplicateKeys,
+      type: "gauge",
+      help: "Build cache keys executed by more than one job past queued.",
+    },
+    {
+      name: SHARED.queueBlockedSameKey,
+      type: "gauge",
+      help: "Runnable queued static rows held back by a leased sibling with the same cache key (Singleflight); 0 when the feature is off.",
     },
     {
       name: SHARED.maxPerRequester,

@@ -101,10 +101,10 @@ describe("M6 series through the metrics runtime", () => {
     ).toMatch(/ 1$/) // the unknown one was not counted
     // no job id, cache key or repository ever becomes a label
     expect(text).not.toMatch(/job-1|cache-key|acme/)
-    // fixed catalogue: 562 at most, below the cap of 600
+    // fixed catalogue: 565 at most, below the cap of 600
     const samples = text
       .split("\n")
       .filter((l) => l !== "" && !l.startsWith("#")).length
-    expect(samples).toBeLessThanOrEqual(562)
+    expect(samples).toBeLessThanOrEqual(565)
   })
 })

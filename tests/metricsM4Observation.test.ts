@@ -46,7 +46,8 @@ const reader: SharedStateReader = {
           text === SHARED_STATE_STATEMENTS.staticQueue ||
           text === SHARED_STATE_STATEMENTS.fullstackQueue
             ? [empty]
-            : text === SHARED_STATE_STATEMENTS.duplicates
+            : text === SHARED_STATE_STATEMENTS.duplicates ||
+                text === SHARED_STATE_STATEMENTS.executingDuplicates
               ? [{ duplicate_jobs: "0", duplicate_keys: "0" }]
               : text === SHARED_STATE_STATEMENTS.perRequester
                 ? [{ max_active: "0" }]

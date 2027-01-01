@@ -105,6 +105,8 @@ export interface MetricsRuntimeOptions {
   readonly collectors?: {
     /** The product pool, read through short READ ONLY transactions by the `shared_db` collector. */
     readonly database?: SharedStateReader
+    /** Whether queue Singleflight is on (only changes what shared_queue_blocked_same_key reports). */
+    readonly singleflight?: boolean
     /** `ReadinessProbe.snapshot()` only: the mirror never runs a check. */
     readonly readiness?: ReadinessSource
     readonly workerLoops?: ProcessSources["loops"]
@@ -191,7 +193,11 @@ export function composeMetricsRuntime(
       const definitions: CollectorDefinition<unknown>[] = []
       if (spec.database)
         definitions.push(
-          eraseCollector(createSharedStateCollector(spec.database, timing)),
+          eraseCollector(
+            createSharedStateCollector(spec.database, timing, {
+              singleflight: spec.singleflight,
+            }),
+          ),
         )
       if (spec.host?.sandbox)
         definitions.push(

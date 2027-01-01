@@ -271,6 +271,71 @@ describeWithPostgres("shared-state collector against PostgreSQL", () => {
     )
   })
 
+  it("Singleflight gauges: executing duplicates ignore queued followers; blocked rows need a leased sibling and the feature on", async () => {
+    const K = "a".repeat(64)
+    const OTHER = "b".repeat(64)
+    const put = async (
+      status: string,
+      cacheKey: string,
+      queue: {
+        state: "queued" | "leased"
+        availableAt: string
+        leaseExpires?: string
+      } | null,
+    ) => {
+      const id = await job(status, "u-" + randomUUID(), cacheKey)
+      if (queue)
+        await database.query(
+          `INSERT INTO peephole_preview_queue (
+             job_id, payload, status, available_at, lease_owner, lease_expires_at,
+             attempts, created_at, updated_at
+           ) VALUES ($1, jsonb_build_object('cacheKey', $2::text), $3, ${queue.availableAt},
+             ${queue.leaseExpires ? "'w'" : "NULL"}, ${queue.leaseExpires ?? "NULL"},
+             0, now(), now())`,
+          [id, cacheKey, queue.state],
+        )
+      return id
+    }
+    // a live leader and three followers of K; one delayed follower; a follower of another key
+    await put("building", K, {
+      state: "leased",
+      availableAt: "now()",
+      leaseExpires: T(60),
+    })
+    await put("queued", K, { state: "queued", availableAt: "now()" })
+    await put("queued", K, { state: "queued", availableAt: T(-5) })
+    await put("queued", K, { state: "queued", availableAt: T(30) }) // delayed: not runnable
+    await put("queued", OTHER, { state: "queued", availableAt: "now()" }) // no leased sibling
+    const on = sharedStateGauges(
+      await readSharedState(database, undefined, undefined, true),
+    )
+    expect(gauge(on, "peephole_shared_queue_blocked_same_key")).toBe(2)
+    expect(gauge(on, "peephole_shared_executing_duplicate_jobs")).toBe(0) // one executing job, queued followers do not count
+    expect(
+      gauge(on, "peephole_shared_inflight_duplicate_jobs"),
+    ).toBeGreaterThan(0)
+    const off = sharedStateGauges(await readSharedState(database))
+    expect(gauge(off, "peephole_shared_queue_blocked_same_key")).toBe(0)
+    // an expired leader that is not recovered yet still holds the key: the followers stay blocked
+    await database.query(
+      "UPDATE peephole_preview_queue SET lease_expires_at = now() - interval '1 minute' WHERE status = 'leased'",
+    )
+    const expired = sharedStateGauges(
+      await readSharedState(database, undefined, undefined, true),
+    )
+    expect(gauge(expired, "peephole_shared_queue_blocked_same_key")).toBe(2)
+    // real duplicate execution: a second job of K past queued
+    await put("installing", K, null)
+    const dup = sharedStateGauges(
+      await readSharedState(database, undefined, undefined, true),
+    )
+    expect(gauge(dup, "peephole_shared_executing_duplicate_jobs")).toBe(1)
+    expect(gauge(dup, "peephole_shared_executing_duplicate_keys")).toBe(1)
+    expect(JSON.stringify(dup.map((g) => [g.labels, g.value]))).not.toMatch(
+      /aaaa|bbbb/,
+    )
+  })
+
   it("counts live and expired-but-unpurged artifact cache rows apart", async () => {
     await database.query(
       `INSERT INTO peephole_preview_artifacts (cache_key, artifact_id, expires_at) VALUES

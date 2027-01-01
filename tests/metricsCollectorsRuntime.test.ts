@@ -61,6 +61,11 @@ function reader(
       SHARED_STATE_STATEMENTS.duplicates,
       [{ duplicate_jobs: "2", duplicate_keys: "1" }],
     ],
+    [
+      SHARED_STATE_STATEMENTS.executingDuplicates,
+      [{ duplicate_jobs: "1", duplicate_keys: "1" }],
+    ],
+    [SHARED_STATE_STATEMENTS.blockedSameKey, [{ blocked: "3" }]],
     [SHARED_STATE_STATEMENTS.perRequester, [{ max_active: "2" }]],
     [SHARED_STATE_STATEMENTS.artifactCache, [{ live: "7", expired: "0" }]],
   ])
@@ -205,7 +210,7 @@ describe("collectors inside the metrics runtime", () => {
           1 &&
         valueOf(t, 'peephole_collector_last_run_ok{collector="process"}') === 1,
     )
-    expect(parseExposition(text)).toHaveLength(52)
+    expect(parseExposition(text)).toHaveLength(55)
     expect(
       valueOf(
         text,
@@ -270,7 +275,7 @@ describe("collectors inside the metrics runtime", () => {
     const lines = text
       .split("\n")
       .filter((l) => l !== "" && !l.startsWith("#")).length
-    expect(lines).toBeLessThanOrEqual(562)
+    expect(lines).toBeLessThanOrEqual(565)
     // "secret" is also a legitimate maintenance task label; the hostile text in this test is the host name
     expect(text).not.toMatch(/secret-host|ECONNREFUSED/)
   })
@@ -305,7 +310,7 @@ describe("collectors inside the metrics runtime", () => {
     expect(calls.transactions).toBeLessThanOrEqual(6)
     expect(calls.open).toBe(calls.closed)
     expect(calls.statements).toBe(
-      calls.transactions * (SHARED_STATE_STATEMENTS.setup.length + 6),
+      calls.transactions * (SHARED_STATE_STATEMENTS.setup.length + 7),
     )
   })
 

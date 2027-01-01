@@ -78,6 +78,12 @@ const ACTIVE_LIST = ACTIVE_JOB_STATUSES.map((status) => `'${status}'`).join(
   ", ",
 )
 
+const EXECUTING_LIST = ACTIVE_JOB_STATUSES.filter(
+  (status) => status !== "queued",
+)
+  .map((status) => `'${status}'`)
+  .join(", ")
+
 /** The exact statements, in order. Exported so a test can hold them to the read-only allowlist. */
 export const SHARED_STATE_STATEMENTS = {
   setup: [
@@ -110,6 +116,35 @@ export const SHARED_STATE_STATEMENTS = {
       HAVING count(*) > 1
     ) AS shared
   `,
+  // jobs that really run: past queued. A key with n such jobs has n-1 duplicated executions.
+  executingDuplicates: `
+    SELECT
+      COALESCE(sum(n - 1), 0) AS duplicate_jobs,
+      count(*) AS duplicate_keys
+    FROM (
+      SELECT cache_key, count(*) AS n
+      FROM peephole_preview_jobs
+      WHERE status IN (${EXECUTING_LIST})
+      GROUP BY cache_key
+      HAVING count(*) > 1
+    ) AS executing
+  `,
+  // Singleflight holds back a runnable queued row while a sibling (same valid cache key) is leased,
+  // live or expired-not-yet-recovered. Only the static queue has the feature.
+  blockedSameKey: `
+    SELECT count(*) AS blocked
+    FROM peephole_preview_queue AS queued
+    WHERE queued.status = 'queued'
+      AND queued.available_at <= now()
+      AND queued.payload->>'cacheKey' ~ '^[0-9a-f]{64}$'
+      AND EXISTS (
+        SELECT 1
+        FROM peephole_preview_queue AS sibling
+        WHERE sibling.job_id <> queued.job_id
+          AND sibling.status = 'leased'
+          AND sibling.payload->>'cacheKey' = queued.payload->>'cacheKey'
+      )
+  `,
   perRequester: `
     SELECT COALESCE(max(n), 0) AS max_active
     FROM (
@@ -140,6 +175,9 @@ export interface SharedStateFacts {
   readonly activeByStatus: Readonly<Record<string, number>>
   readonly duplicateJobs: number
   readonly duplicateKeys: number
+  readonly executingDuplicateJobs: number
+  readonly executingDuplicateKeys: number
+  readonly queueBlockedSameKey: number
   readonly maxActivePerRequester: number
   readonly cacheEntries: number
   readonly cacheExpiredUnpurged: number
@@ -176,6 +214,7 @@ export async function readSharedState(
   reader: SharedStateReader,
   now: () => number = () => performance.now(),
   signal?: AbortSignal,
+  singleflight = false,
 ): Promise<SharedStateFacts> {
   return reader.transaction(
     async (rawClient) => {
@@ -210,6 +249,15 @@ export async function readSharedState(
       const duplicates = oneRow(
         (await client.query(SHARED_STATE_STATEMENTS.duplicates)).rows,
       )
+      const executing = oneRow(
+        (await client.query(SHARED_STATE_STATEMENTS.executingDuplicates)).rows,
+      )
+      // off: nothing is ever held back, so the answer is 0 without asking (and without a statement)
+      const blocked = singleflight
+        ? oneRow(
+            (await client.query(SHARED_STATE_STATEMENTS.blockedSameKey)).rows,
+          ).blocked
+        : 0
       const perRequester = oneRow(
         (await client.query(SHARED_STATE_STATEMENTS.perRequester)).rows,
       )
@@ -221,6 +269,9 @@ export async function readSharedState(
         activeByStatus: active,
         duplicateJobs: count(duplicates.duplicate_jobs),
         duplicateKeys: count(duplicates.duplicate_keys),
+        executingDuplicateJobs: count(executing.duplicate_jobs),
+        executingDuplicateKeys: count(executing.duplicate_keys),
+        queueBlockedSameKey: count(blocked),
         maxActivePerRequester: count(perRequester.max_active),
         cacheEntries: count(cache.live),
         cacheExpiredUnpurged: count(cache.expired),
@@ -260,6 +311,15 @@ export function sharedStateGauges(facts: SharedStateFacts): GaugeValue[] {
   out.push(
     { name: SHARED.duplicateJobs, value: facts.duplicateJobs },
     { name: SHARED.duplicateKeys, value: facts.duplicateKeys },
+    {
+      name: SHARED.executingDuplicateJobs,
+      value: facts.executingDuplicateJobs,
+    },
+    {
+      name: SHARED.executingDuplicateKeys,
+      value: facts.executingDuplicateKeys,
+    },
+    { name: SHARED.queueBlockedSameKey, value: facts.queueBlockedSameKey },
     { name: SHARED.maxPerRequester, value: facts.maxActivePerRequester },
     { name: SHARED.cacheEntries, value: facts.cacheEntries },
     { name: SHARED.cacheExpiredUnpurged, value: facts.cacheExpiredUnpurged },
@@ -284,6 +344,9 @@ function ownedSeries(): Array<{
   for (const name of [
     SHARED.duplicateJobs,
     SHARED.duplicateKeys,
+    SHARED.executingDuplicateJobs,
+    SHARED.executingDuplicateKeys,
+    SHARED.queueBlockedSameKey,
     SHARED.maxPerRequester,
     SHARED.cacheEntries,
     SHARED.cacheExpiredUnpurged,
@@ -295,12 +358,14 @@ function ownedSeries(): Array<{
 export function createSharedStateCollector(
   reader: SharedStateReader,
   timing: { intervalMs?: number; timeoutMs?: number } = {},
+  options: { singleflight?: boolean } = {},
 ): CollectorDefinition<SharedStateFacts> {
   return {
     name: "shared_db",
     intervalMs: timing.intervalMs ?? 15_000,
     timeoutMs: timing.timeoutMs ?? 10_000,
-    collect: (signal) => readSharedState(reader, undefined, signal),
+    collect: (signal) =>
+      readSharedState(reader, undefined, signal, options.singleflight === true),
     toGauges: sharedStateGauges,
     owned: ownedSeries(),
   }

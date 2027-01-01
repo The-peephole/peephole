@@ -74,7 +74,9 @@ describe("production wiring of the metrics endpoint (server.ts)", () => {
       source.indexOf("composeMetricsRuntime({"),
       source.indexOf("const api = await startNodePreviewApi"),
     )
-    expect(compose).toMatch(/collectors: \{\s+database,\s+readiness,/)
+    expect(compose).toMatch(
+      /collectors: [{][^]*?database,[^]*?singleflight: productionConfig[.]queueSingleflight,[^]*?readiness,/,
+    )
     expect(compose).toContain("static: staticActivity")
     expect(compose).toContain("backend: [backendActivity]")
     expect(compose).toContain("fullstack: [fullStackActivity]")
