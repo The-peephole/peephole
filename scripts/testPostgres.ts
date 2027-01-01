@@ -34,6 +34,8 @@ async function main(explicitTestUrl: string) {
           "run",
           "--no-file-parallelism",
           "tests/postgresIntegration.test.ts",
+          "tests/postgresLeaseFencing.test.ts",
+          "tests/postgresLeaseLossLoop.test.ts",
           "tests/postgresFullStackPreview.test.ts",
           "tests/postgresTemporaryDatabase.test.ts",
           "tests/postgresTemporaryDatabaseReaper.test.ts",
