@@ -80,7 +80,13 @@ describe("migration 006 text", () => {
       "CHECK (singleflight_key IS NULL OR singleflight_key ~ '^[0-9a-f]{64}$')",
     )
     // nothing destructive and no backfill: existing rows and running jobs are never touched
-    expect(sql).not.toMatch(/\b(DROP|DELETE|TRUNCATE|UPDATE)\b/i)
+    expect(sql).not.toMatch(/^[ ]*(DROP|DELETE|TRUNCATE|UPDATE)[ ]/im)
+    // the claim lives as long as the lease: a trigger clears it when a row leaves the leased state
+    expect(sql).toContain("BEFORE UPDATE OF status ON peephole_preview_queue")
+    expect(sql).toContain(
+      "IF OLD.status = 'leased' AND NEW.status <> 'leased' THEN",
+    )
+    expect(sql).toContain("NEW.singleflight_key := NULL")
     expect(sql).not.toMatch(/ALTER COLUMN|SET NOT NULL/i)
   })
 })

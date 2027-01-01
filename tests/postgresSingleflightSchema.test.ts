@@ -104,6 +104,17 @@ describeWithPostgres(
         "UPDATE peephole_preview_queue SET status = $2, lease_owner = NULL, lease_expires_at = NULL WHERE job_id = $1",
         [id, status],
       )
+    const expire = (id: string) =>
+      database.query(
+        "UPDATE peephole_preview_queue SET lease_expires_at = now() - interval '1 minute' WHERE job_id = $1",
+        [id],
+      )
+    /** What an older version, or a worker with the feature off, does: it leases and never writes the claim. */
+    const legacyLease = (id: string) =>
+      database.query(
+        "UPDATE peephole_preview_queue SET status = 'leased', lease_owner = 'legacy-worker', attempts = attempts + 1, lease_expires_at = now() + interval '1 minute' WHERE job_id = $1",
+        [id],
+      )
     const conflictOf = async (operation: Promise<unknown>) =>
       operation.then(
         () => null,
@@ -202,6 +213,90 @@ describeWithPostgres(
       const a = await queued(key)
       await lease(a, { claim: key, expired: true })
       await expect(lease(a, { claim: key })).resolves.toBeDefined()
+    })
+
+    describe("the claim lives exactly as long as the lease (trigger)", () => {
+      const claimOf = async (id: string) =>
+        (
+          await database.query<{ singleflight_key: string | null }>(
+            "SELECT singleflight_key FROM peephole_preview_queue WHERE job_id = $1",
+            [id],
+          )
+        ).rows[0]?.singleflight_key
+
+      it("leaving the leased state by any UPDATE of the status clears the claim: release and cancel, whoever writes them (an older version, the feature off)", async () => {
+        for (const next of ["queued", "cancelled"] as const) {
+          const key = newKey()
+          const id = await queued(key)
+          await lease(id, { claim: key })
+          expect(await claimOf(id)).toBe(key)
+          // exactly what the unchanged release and cancel statements do: they do not mention the claim at all
+          await database.query(
+            "UPDATE peephole_preview_queue SET status = $2, lease_owner = NULL, lease_expires_at = NULL, updated_at = now() WHERE job_id = $1",
+            [id, next],
+          )
+          expect(await claimOf(id)).toBeNull()
+        }
+      })
+
+      it("a recovery (leased to leased) keeps the claim, an expired lease or not, and a renewal does not touch it", async () => {
+        const key = newKey()
+        const id = await queued(key)
+        await lease(id, { claim: key })
+        await database.query(
+          "UPDATE peephole_preview_queue SET lease_expires_at = now() + interval '5 minutes' WHERE job_id = $1",
+          [id],
+        ) // renew
+        expect(await claimOf(id)).toBe(key)
+        await expire(id)
+        await database.query(
+          "UPDATE peephole_preview_queue SET status = 'leased', lease_owner = 'legacy-recoverer', attempts = attempts + 1, lease_expires_at = now() + interval '1 minute' WHERE job_id = $1",
+          [id],
+        ) // an older version or a worker with the feature off recovers the expired row
+        expect(await claimOf(id)).toBe(key)
+      })
+
+      it("released after an ON lease, then leased again by workers that do not write the claim: no stale claim, no spurious unique violation", async () => {
+        const key = newKey()
+        const first = await queued(key)
+        const second = await queued(key)
+        await lease(first, { claim: key })
+        await setStatus(first, "queued")
+        await lease(second, { claim: key })
+        await setStatus(second, "queued")
+        // both rows are queued with no claim left; an OFF worker leases both at once
+        expect(await claimOf(first)).toBeNull()
+        expect(await claimOf(second)).toBeNull()
+        await expect(legacyLease(first)).resolves.toBeDefined()
+        await expect(legacyLease(second)).resolves.toBeDefined()
+        expect(await claimOf(first)).toBeNull()
+      })
+
+      it("an acknowledged (deleted) row frees the key", async () => {
+        const key = newKey()
+        const a = await queued(key)
+        const b = await queued(key)
+        await lease(a, { claim: key })
+        await database.query(
+          "DELETE FROM peephole_preview_queue WHERE job_id = $1",
+          [a],
+        )
+        await expect(lease(b, { claim: key })).resolves.toBeDefined()
+      })
+
+      it("the trigger and its function exist once, and re-running the migration does not duplicate or break them", async () => {
+        await applyPostgresMigrations(database)
+        const triggers = await database.query<{ n: string }>(
+          "SELECT count(*)::text AS n FROM pg_trigger WHERE tgname = 'peephole_preview_queue_release_claim' AND tgrelid = 'peephole_preview_queue'::regclass",
+        )
+        expect(triggers.rows[0]?.n).toBe("1")
+        // several processes starting together all run the migration: none of them fails
+        await expect(
+          Promise.all(
+            [1, 2, 3, 4].map(() => applyPostgresMigrations(database)),
+          ),
+        ).resolves.toBeDefined()
+      })
     })
 
     it("a claim of the wrong shape is rejected by the database", async () => {
