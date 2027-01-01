@@ -16,6 +16,7 @@ const MIGRATIONS = [
     import.meta.url,
   ),
   new URL("./migrations/005_temporary_databases.sql", import.meta.url),
+  new URL("./migrations/006_queue_singleflight_claim.sql", import.meta.url),
 ]
 
 export async function applyPostgresMigrations(
