@@ -112,7 +112,7 @@ describe.skipIf(!ENABLED)(
               : "FAIL"
 
         for (const stage of PLAN) {
-          const stageTag = `W${String(stage.workers)}`
+          const stageTag = `W${String(stage.workers)}${stage.repetition === undefined ? "" : `-rep${String(stage.repetition)}`}`
           const started = await r.start({
             metrics: true,
             maxStdoutLines: 100_000,

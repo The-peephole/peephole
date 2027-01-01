@@ -10,6 +10,7 @@ export const PILOT_MODES = [
   "diag-seq",
   "w2-start",
   "d4-w2-r2",
+  "baseline-w2",
 ] as const
 export type PilotMode = (typeof PILOT_MODES)[number]
 
@@ -33,6 +34,8 @@ export interface Scenario {
   readonly cache: "cold" | "warm"
 }
 export interface Stage {
+  /** Set by the official baseline: which independent repetition of its scenario this stage is. */
+  readonly repetition?: number
   readonly workers: number
   readonly scenarios: readonly Scenario[]
 }
@@ -112,8 +115,41 @@ export const FULL_PLAN: readonly Stage[] = [
   },
 ]
 
+/** Scenarios of the official W=2 baseline: same key R=2, same key R=6, different keys R=2, all cold. */
+const BASELINE_SCENARIOS: readonly Omit<Scenario, "keyGroup">[] = [
+  { name: "A-same-R2-cold", requests: 2, keys: 1, cache: "cold" },
+  { name: "B-same-R6-cold", requests: 6, keys: 1, cache: "cold" },
+  { name: "C-diff-R2-cold", requests: 2, keys: 2, cache: "cold" },
+]
+export const BASELINE_REPETITIONS = 5
+
+/**
+ * One fresh server per repetition, repetitions interleaved A,B,C,A,B,C,... so that a slow drift of the host
+ * does not fall on one scenario. Every stage has its own key group, so every run is cold.
+ */
+export function baselinePlan(
+  repetitions = BASELINE_REPETITIONS,
+): readonly Stage[] {
+  const stages: Stage[] = []
+  for (let repetition = 1; repetition <= repetitions; repetition += 1)
+    for (const base of BASELINE_SCENARIOS)
+      stages.push({
+        repetition,
+        workers: 2,
+        scenarios: [
+          {
+            ...base,
+            keyGroup: `bl-${base.name.slice(0, 1).toLowerCase()}-r${String(repetition)}`,
+          },
+        ],
+      })
+  return stages
+}
+
 export function planFor(mode: PilotMode): readonly Stage[] {
   switch (mode) {
+    case "baseline-w2":
+      return baselinePlan()
     case "pilot":
       return FULL_PLAN
     case "diag-r2":
