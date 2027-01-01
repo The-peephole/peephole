@@ -11,6 +11,7 @@ export const PILOT_MODES = [
   "w2-start",
   "d4-w2-r2",
   "baseline-w2",
+  "control-w2",
 ] as const
 export type PilotMode = (typeof PILOT_MODES)[number]
 
@@ -150,6 +151,9 @@ export function planFor(mode: PilotMode): readonly Stage[] {
   switch (mode) {
     case "baseline-w2":
       return baselinePlan()
+    case "control-w2":
+      // one repetition of A, B, C (the OFF control group of the after-Singleflight comparison)
+      return baselinePlan(1)
     case "pilot":
       return FULL_PLAN
     case "diag-r2":
