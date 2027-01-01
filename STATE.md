@@ -1,6 +1,6 @@
 # STATE.md — where Peephole stands (update in the PR that changes it)
 
-Last verified: 2026-12-31 against `main` = `48319a3` (#95 merged; P4A/P4C/P4D real-host runs, see below). Rules: `AGENTS.md`. Verify with
+Last verified: 2027-01-01 against `main` = `8489bba` (Metrics M1-M6 merged; #110 and #111 are Draft docs/harness). Rules: `AGENTS.md`. Verify with
 `git log` and the code before trusting this file.
 
 ## Shipped baseline
@@ -100,3 +100,9 @@ Last verified: 2026-12-31 against `main` = `48319a3` (#95 merged; P4A/P4C/P4D re
 
 No AWS or paid resources, no production deploy or store update, no weakening of the security
 boundaries, no concurrency default change, heavy or system-changing runs only with approval.
+
+## Update 2027-01-01 (Metrics and baseline)
+
+- Metrics M1-M6 are merged (562 series, cap 600, `docs/METRICS_DESIGN.md`); the allocator self-wait fix (#106) and S6 (#108) are merged. Real-host evidence: `P5-METRICS-M5M6-REAL`, `-DIAG`, `-D3D4` (outside the repository).
+- P2D Stage 2 (shared in-flight build execution) is the Singleflight work: designed in `docs/SINGLEFLIGHT_DESIGN.md` once merged; not implemented. Baseline and pilot scope: `docs/SINGLEFLIGHT_BASELINE_PLAN.md`.
+- Open: an intermittent leftover sandbox bundle seen once in a W=1 pilot (unexplained, not reproduced in D1/D3); the `null-netns` mount per runsc state root (F-4).

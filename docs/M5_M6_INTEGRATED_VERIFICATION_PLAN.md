@@ -1,6 +1,6 @@
 # Plan: one integrated real-environment verification session for Metrics M5 + M6
 
-Status: plan only, nothing here has been run. Checked against main `eba7469` (S5a #103, S5b #104, allocator fix #106 and M5 #105 are merged; S6 and M6 are separate Draft PRs and must be merged before the session). WSL2 Ubuntu-24.04, one suite at a time,
+Status: plan only, nothing here has been run. Checked against main `8489bba`: S5a #103, S5b #104, allocator fix #106, M5 #105, S6 #108 and M6 #109 are merged. WSL2 Ubuntu-24.04, one suite at a time,
 host snapshot before and after, stop on any foreign process or residue, no retry or force deletion after a failure (AGENTS.md). **No step fills the real disk**;
 disk-short behaviour is exercised only through the injected `statFilesystem` portable tests and by lowering the configured reserve relative to the real free space.
 
@@ -20,3 +20,9 @@ Record numbers; they are the pre-Singleflight baseline, together with the M6 ser
 9. Residue check: end snapshot equals start snapshot (mounts, loops, namespaces, nft, bundle dirs, processes).
 
 10. Real work: real preview jobs of each kind (static, backend, fullstack) from allocation to reclamation, with job duration and recovered-lease counters compared against the job store and worker logs.
+
+## Notes fixed after the M6 merge (main `8489bba`)
+- Series: 562 with the cap 600. M6 series to verify against the real run: `worker_job_duration_seconds{outcome}` (a job with an unknown clock is counted in `jobs_total` but not in this histogram), `worker_lease_recovered_total` (needs a real expired-lease takeover; if the harness cannot produce one safely it is NOT_RUN, not PASS), `preview_end_to_end_seconds{result}`.
+- `preview_end_to_end_seconds` is not one end-to-end latency: `ready_hit` is the API admission time, `ready_miss`/`failed` run from queue-row creation to the terminal update on the database clock. Check each against its own reference (admission timing in the access log, the queue row's `created_at` and the job's terminal update), and measure the user latency with the external client.
+- With metrics off, no observer is attached: confirm the PostgreSQL statement log of a terminal update has no queue read and the process has no `peephole_*` metrics listener.
+- Scenarios the existing harness cannot induce safely (an allocation failure after publication, an expired-lease takeover, a database clock skew) are INCONCLUSIVE or NOT_RUN; no test-only switch is added to the product. `OUTAGE_COLLECTOR_SESSIONS` stays INCONCLUSIVE without direct evidence.
