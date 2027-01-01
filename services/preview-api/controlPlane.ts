@@ -26,6 +26,7 @@ import type {
   PreviewArtifactCache,
   PreviewArtifactSigner,
   PreviewJobStore,
+  LeaseFence,
   PreviewJobTerminalObserver,
   PreviewLatencyObserver,
   PreviewPlanResolver,
@@ -379,16 +380,22 @@ export class PreviewControlPlane {
   async markPhase(
     jobId: string,
     status: "fetching" | "installing" | "building" | "publishing",
+    fence?: LeaseFence,
   ): Promise<PreviewJob> {
-    const updated = await this.store.update(jobId, (job) => {
-      const allowed = NEXT_PHASES.get(job.status)
+    const updated = await this.store.update(
+      jobId,
+      (job) => {
+        const allowed = NEXT_PHASES.get(job.status)
 
-      if (!allowed?.has(status)) {
-        throw invalidTransition(job.status, status)
-      }
+        if (!allowed?.has(status)) {
+          throw invalidTransition(job.status, status)
+        }
 
-      return transition(job, status, this.now())
-    })
+        return transition(job, status, this.now())
+      },
+      undefined,
+      { fence },
+    )
 
     return toPublicJob(updated)
   }
@@ -398,6 +405,7 @@ export class PreviewControlPlane {
     jobId: string,
     recovered = false,
     abandon = false,
+    fence?: LeaseFence,
   ): Promise<boolean> {
     let started = false
     await this.store.update(
@@ -416,6 +424,7 @@ export class PreviewControlPlane {
         return transition(job, "fetching", this.now())
       },
       this.onTerminal,
+      { fence },
     )
     return started
   }
@@ -432,7 +441,7 @@ export class PreviewControlPlane {
    * left as it is and reported as not completed. Persistence errors propagate so the
    * queue retries. The cache entry itself is never written or extended here.
    */
-  async completeFromCache(jobId: string): Promise<boolean> {
+  async completeFromCache(jobId: string, fence?: LeaseFence): Promise<boolean> {
     const stored = await this.store.get(jobId)
     if (!stored) return false
     // A job past its own deadline is failed (RUNNER_TIMEOUT) here, not resurrected.
@@ -477,6 +486,7 @@ export class PreviewControlPlane {
         }
       },
       this.onTerminal,
+      { fence },
     )
     return completed
   }
@@ -490,7 +500,11 @@ export class PreviewControlPlane {
     )
   }
 
-  async failWorkerJob(jobId: string, code: PreviewJobErrorCode): Promise<void> {
+  async failWorkerJob(
+    jobId: string,
+    code: PreviewJobErrorCode,
+    fence?: LeaseFence,
+  ): Promise<void> {
     await this.store.update(
       jobId,
       (job) =>
@@ -502,6 +516,7 @@ export class PreviewControlPlane {
             }
           : job,
       this.onTerminal,
+      { fence },
     )
   }
 
@@ -525,7 +540,11 @@ export class PreviewControlPlane {
     return toPublicJob(updated)
   }
 
-  async complete(jobId: string, artifactId: string): Promise<PreviewJob> {
+  async complete(
+    jobId: string,
+    artifactId: string,
+    fence?: LeaseFence,
+  ): Promise<PreviewJob> {
     const now = this.now()
     const expiresAt = new Date(now.getTime() + this.artifactTtlMs)
     const current = await this.store.get(jobId)
@@ -557,8 +576,14 @@ export class PreviewControlPlane {
         }
       },
       this.onTerminal,
+      {
+        fence,
+        publishMapping: { cacheKey: current.cacheKey, artifactId, expiresAt },
+      },
     )
-    await this.artifactCache.put(current.cacheKey, artifactId, expiresAt)
+    // A store that published the mapping in the same transaction has nothing left to do here.
+    if (!this.store.atomicMappingPublish)
+      await this.artifactCache.put(current.cacheKey, artifactId, expiresAt)
 
     return toPublicJob(updated)
   }

@@ -10,6 +10,8 @@ import {
   type OutputLimits,
 } from "../../core/runner/archivePolicy"
 import type { PreviewControlPlane } from "../preview-api/controlPlane"
+import { isLeaseLost } from "../preview-api/errors"
+import type { LeaseFence } from "../preview-api/ports"
 import { DEFAULT_RUNNER_TIMEOUTS } from "../../core/runner/runnerLimits"
 import type {
   ArtifactPublisher,
@@ -38,7 +40,20 @@ export interface PreviewJobWorkerOptions {
   cleanup?: (job: QueuedPreviewJob) => void | Promise<void>
 }
 
+/**
+ * What a run reports to its caller besides "done": `lease_lost` means the run ended because the queue lease it relied on
+ * is no longer held (another attempt owns the row, or it expired). The caller must not acknowledge it: the job is not
+ * finished, and whoever holds or recovers the lease decides its fate.
+ */
+export type PreviewJobRunResult = "lease_lost" | void
+
 export interface PreviewJobRunOptions {
+  /**
+   * The queue lease (worker id and attempt) this run works under. Every state change the worker makes is
+   * applied only while that lease is held on the database (docs/SINGLEFLIGHT_DESIGN.md 5.4); when it is not,
+   * the run stops quietly and writes nothing. Absent (tests, the in-memory queue): no fencing.
+   */
+  fence?: LeaseFence
   signal?: AbortSignal
   recovered?: boolean
   abandon?: boolean
@@ -66,16 +81,22 @@ export class PreviewJobWorker {
   async run(
     queued: QueuedPreviewJob,
     options: PreviewJobRunOptions = {},
-  ): Promise<void> {
+  ): Promise<PreviewJobRunResult> {
     options.signal?.throwIfAborted()
-    if (
-      !(await this.controlPlane.startWorkerJob(
+    let admitted: boolean
+    try {
+      admitted = await this.controlPlane.startWorkerJob(
         queued.jobId,
         options.recovered,
         options.abandon,
-      ))
-    )
-      return
+        options.fence,
+      )
+    } catch (error) {
+      // the lease is gone before the run began: another attempt owns the job, this one touches nothing
+      if (isLeaseLost(error)) return "lease_lost"
+      throw error
+    }
+    if (!admitted) return
     const log = createWorkerJobLogger(queued.jobId, {
       sink: this.options.log,
       now: this.options.monotonicNow,
@@ -121,7 +142,10 @@ export class PreviewJobWorker {
       // An identical build may have finished since this job was admitted as a miss;
       // reuse it before spending a sandbox, rootfs copy, install and build.
       signal.throwIfAborted() // a lost lease must not complete anything
-      const reused = await this.controlPlane.completeFromCache(queued.jobId)
+      const reused = await this.controlPlane.completeFromCache(
+        queued.jobId,
+        options.fence,
+      )
       log.cacheRecheck(reused ? "reused" : "miss")
       if (reused) {
         log.jobCompleted(startedAt)
@@ -141,16 +165,28 @@ export class PreviewJobWorker {
         signal,
         log,
         startedAt,
+        options.fence,
       )
     } catch (error) {
+      // A run that lost its lease is not a failed job: the attempt that holds the lease decides the job's fate.
+      // Nothing is logged as a failure and nothing is written; the workspace is still cleaned in finally.
+      if (isLeaseLost(error)) return "lease_lost"
       const code: PreviewJobErrorCode = timedOut
         ? "RUNNER_TIMEOUT"
         : signal.aborted
           ? "RUNNER_UNAVAILABLE"
           : phaseErrorCode(error)
+      // The failure is counted and logged only when it is really the outcome of this attempt: if the fence rejects the
+      // failure update the lease was lost, the attempt that holds the lease decides, and no failure is reported here.
+      try {
+        await this.controlPlane.failWorkerJob(queued.jobId, code, options.fence)
+      } catch (writeError) {
+        if (isLeaseLost(writeError)) return "lease_lost"
+        // any other persistence failure still counts (as before) and propagates to the queue so it is retried
+        log.jobFailed(code, startedAt)
+        throw writeError
+      }
       log.jobFailed(code, startedAt)
-      // Propagate persistence failures to the queue so they are retried, never silently acknowledged.
-      await this.controlPlane.failWorkerJob(queued.jobId, code)
     } finally {
       stopped = true
       clearTimeout(timeout)
@@ -170,6 +206,7 @@ export class PreviewJobWorker {
     signal: AbortSignal,
     log: WorkerJobLogger,
     startedAt: number,
+    fence?: LeaseFence,
   ): Promise<void> {
     const { jobId, plan } = queued
     const timed = async <T>(
@@ -201,7 +238,7 @@ export class PreviewJobWorker {
 
     if (plan.installCommand) {
       signal.throwIfAborted()
-      await this.controlPlane.markPhase(jobId, "installing")
+      await this.controlPlane.markPhase(jobId, "installing", fence)
       await timed("install", () =>
         runPhase("INSTALL_FAILED", () =>
           this.installer.install(workspace, archive, plan, signal),
@@ -211,7 +248,7 @@ export class PreviewJobWorker {
 
     if (plan.buildCommand) {
       signal.throwIfAborted()
-      await this.controlPlane.markPhase(jobId, "building")
+      await this.controlPlane.markPhase(jobId, "building", fence)
       await timed("build", () =>
         runPhase("BUILD_FAILED", () =>
           this.builder.build(workspace, plan, signal),
@@ -220,7 +257,7 @@ export class PreviewJobWorker {
     }
 
     signal.throwIfAborted()
-    await this.controlPlane.markPhase(jobId, "publishing")
+    await this.controlPlane.markPhase(jobId, "publishing", fence)
     const published = await timed("publish", async () => {
       const output = await runPhase("PUBLISH_FAILED", () =>
         this.outputResolver.resolve(workspace, plan, signal),
@@ -234,7 +271,7 @@ export class PreviewJobWorker {
     })
 
     signal.throwIfAborted()
-    await this.controlPlane.complete(jobId, published.artifactId)
+    await this.controlPlane.complete(jobId, published.artifactId, fence)
     log.jobCompleted(startedAt)
   }
 }
