@@ -193,6 +193,8 @@ export class PreviewWorkerLoop {
       logger.leaseAcquired(lease.attempts, recovered, abandon)
       const queueWaitMs = validQueueWait(lease.queueWaitMs)
       await this.worker.run(lease.job, {
+        // the lease this run works under: every state change is checked against it on the database
+        fence: { workerId: this.workerId, attempt: lease.attempts },
         signal,
         recovered,
         abandon,

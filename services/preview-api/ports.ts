@@ -54,7 +54,32 @@ export interface PreviewLatencyObserver {
   record(result: PreviewLatencyResult, elapsedMs?: number): void
 }
 
+/**
+ * The queue lease a worker attempt holds: its worker id and the attempt number the queue gave it. A fenced state
+ * change is applied only while the queue row of the job is leased by exactly this worker and attempt and its
+ * lease has not expired on the database clock (checked in the same transaction as the change).
+ */
+export interface LeaseFence {
+  readonly workerId: string
+  readonly attempt: number
+}
+
+export interface PreviewJobUpdateOptions {
+  readonly fence?: LeaseFence
+  /**
+   * Published in the SAME transaction as the update (only when the store says it does so, see
+   * `atomicMappingPublish`): the cache mapping of the build whose `ready` transition this is.
+   */
+  readonly publishMapping?: {
+    readonly cacheKey: string
+    readonly artifactId: string
+    readonly expiresAt: Date
+  }
+}
+
 export interface PreviewJobStore {
+  /** True when `update` writes `publishMapping` itself, atomically with the job; the caller must then not call the cache. */
+  readonly atomicMappingPublish?: boolean
   get(jobId: string): Promise<StoredPreviewJob | null>
   getByIdempotencyKey(
     requesterId: string,
@@ -76,6 +101,7 @@ export interface PreviewJobStore {
     jobId: string,
     update: (current: StoredPreviewJob) => StoredPreviewJob,
     onTerminal?: PreviewJobTerminalObserver,
+    options?: PreviewJobUpdateOptions,
   ): Promise<StoredPreviewJob>
 }
 

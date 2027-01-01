@@ -1,7 +1,7 @@
 import type { QueryResultRow } from "pg"
 
 import type { PreviewArtifactCache } from "../ports"
-import type { PostgresDatabase } from "./database"
+import type { PostgresDatabase, SqlExecutor } from "./database"
 
 interface ArtifactRow extends QueryResultRow {
   artifact_id: string
@@ -102,6 +102,27 @@ function validInteger(
     : fallback
 }
 
+/** The upsert of one cache mapping; shared by `put` and by the job store's atomic publication. */
+export async function upsertArtifactMapping(
+  executor: Pick<SqlExecutor, "query">,
+  cacheKey: string,
+  artifactId: string,
+  expiresAt: Date,
+): Promise<void> {
+  await executor.query(
+    `
+        INSERT INTO peephole_preview_artifacts (
+          cache_key, artifact_id, expires_at, updated_at
+        ) VALUES ($1, $2, $3, now())
+        ON CONFLICT (cache_key) DO UPDATE
+        SET artifact_id = EXCLUDED.artifact_id,
+            expires_at = EXCLUDED.expires_at,
+            updated_at = now()
+      `,
+    [cacheKey, artifactId, expiresAt],
+  )
+}
+
 export class PostgresPreviewArtifactCache implements PreviewArtifactCache {
   constructor(private readonly database: PostgresDatabase) {}
 
@@ -129,18 +150,7 @@ export class PostgresPreviewArtifactCache implements PreviewArtifactCache {
     artifactId: string,
     expiresAt: Date,
   ): Promise<void> {
-    await this.database.query(
-      `
-        INSERT INTO peephole_preview_artifacts (
-          cache_key, artifact_id, expires_at, updated_at
-        ) VALUES ($1, $2, $3, now())
-        ON CONFLICT (cache_key) DO UPDATE
-        SET artifact_id = EXCLUDED.artifact_id,
-            expires_at = EXCLUDED.expires_at,
-            updated_at = now()
-      `,
-      [cacheKey, artifactId, expiresAt],
-    )
+    await upsertArtifactMapping(this.database, cacheKey, artifactId, expiresAt)
   }
 
   /**
