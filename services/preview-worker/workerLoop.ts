@@ -3,7 +3,7 @@ import type {
   PreviewQueueLease,
 } from "../preview-api/ports"
 import type { QueuedPreviewJob } from "../../types/preview"
-import type { PreviewJobRunOptions } from "./worker"
+import type { PreviewJobRunOptions, PreviewJobRunResult } from "./worker"
 import {
   notifyActivity,
   type WorkerLoopActivity,
@@ -12,7 +12,10 @@ import { createWorkerJobLogger } from "./workerLog"
 import type { WorkerLogEvent, WorkerLogLeaseOutcome } from "./workerLog"
 
 export interface PreviewJobExecutor {
-  run(job: QueuedPreviewJob, options?: PreviewJobRunOptions): Promise<void>
+  run(
+    job: QueuedPreviewJob,
+    options?: PreviewJobRunOptions,
+  ): Promise<PreviewJobRunResult>
 }
 
 export interface PreviewWorkerLoopOptions {
@@ -192,7 +195,7 @@ export class PreviewWorkerLoop {
     try {
       logger.leaseAcquired(lease.attempts, recovered, abandon)
       const queueWaitMs = validQueueWait(lease.queueWaitMs)
-      await this.worker.run(lease.job, {
+      const result = await this.worker.run(lease.job, {
         // the lease this run works under: every state change is checked against it on the database
         fence: { workerId: this.workerId, attempt: lease.attempts },
         signal,
@@ -200,6 +203,14 @@ export class PreviewWorkerLoop {
         abandon,
         ...(queueWaitMs === undefined ? {} : { queueWaitMs }),
       })
+      if (result === "lease_lost") {
+        // The run ended because its lease is gone, not because the job is done. An acknowledge by owner and attempt would
+        // delete the queue row of an unfinished job (it does not look at expiry), and nobody could recover it. The row
+        // is left exactly as it is: its current holder, or the next worker after it expires, decides. Logged as the
+        // existing "acknowledge_lost" outcome (the lease was lost); no acknowledge is sent.
+        logger.leaseFinished("acknowledge_lost", leaseStartedAt, lease.attempts)
+        return
+      }
       const acknowledged = await this.queue.acknowledge(
         lease.job.jobId,
         this.workerId,
