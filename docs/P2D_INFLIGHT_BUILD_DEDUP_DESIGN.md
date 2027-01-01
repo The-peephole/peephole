@@ -146,3 +146,6 @@ subscribers, quota still consumed per request, M12/full-stack paths untouched.
 Implement **Stage 1** first (worker-start cache re-check + put-before-ready); re-measure; build Stage 2 only if
 multi-worker identical builds remain a real cost. Not claimed: any distributed-safety property of option C;
 any performance figure above that is marked projection.
+
+## Note (2027-01-01): Stage 2 for the static queue is refined by `docs/SINGLEFLIGHT_DESIGN.md`
+Measured duplicate concurrent builds at W=2 (5 of 5 independent runs) make Stage 2 relevant. The refined design keeps this document's Stage 1 and its data-boundary conditions but replaces the execution table and subscriber fan-out by a queue-enforced single live lease per cache key. This section only records the pointer; the text above is unchanged.
