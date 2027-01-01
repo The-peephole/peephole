@@ -105,7 +105,7 @@ describeWithPostgres("shared-state collector against PostgreSQL", () => {
 
   it("an empty database is a real zero in every series", async () => {
     const gauges = sharedStateGauges(await readSharedState(database))
-    expect(gauges).toHaveLength(20)
+    expect(gauges).toHaveLength(23)
     for (const g of gauges) expect(g.value).toBe(0)
   })
 
@@ -424,7 +424,7 @@ describeWithPostgres("shared-state collector against PostgreSQL", () => {
       expect(Date.now() - begun).toBeLessThan(2_000)
       release?.()
       await holder
-      expect(sharedStateGauges(await readSharedState(tight))).toHaveLength(20)
+      expect(sharedStateGauges(await readSharedState(tight))).toHaveLength(23)
     } finally {
       await tight.close()
     }
