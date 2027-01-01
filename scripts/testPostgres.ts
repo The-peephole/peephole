@@ -37,6 +37,7 @@ async function main(explicitTestUrl: string) {
           "tests/postgresLeaseFencing.test.ts",
           "tests/postgresLeaseLossLoop.test.ts",
           "tests/postgresFullStackPreview.test.ts",
+          "tests/postgresSingleflightEndToEnd.test.ts",
           "tests/postgresTemporaryDatabase.test.ts",
           "tests/postgresTemporaryDatabaseReaper.test.ts",
           "tests/postgresMetricsCollector.test.ts",
