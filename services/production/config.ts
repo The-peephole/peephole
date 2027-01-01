@@ -10,6 +10,11 @@ import {
 } from "../preview-worker/gvisor/sandboxDisk"
 
 export interface ProductionConfig {
+  /**
+   * Singleflight lease arbitration on the static job queue (docs/SINGLEFLIGHT_DESIGN.md). Off unless
+   * PEEPHOLE_QUEUE_SINGLEFLIGHT is exactly "1"; set it the same on every worker process.
+   */
+  queueSingleflight: boolean
   /** How many jobs this host runs at once -- each PreviewWorkerLoop
    * instance leases and runs jobs one at a time, so N loops means N
    * concurrent gVisor sandboxes. Defaults to 1: the current AWS EC2
@@ -190,6 +195,7 @@ export function readProductionConfig(
     ),
     temporaryDatabases: readTemporaryDatabaseConfig(environment),
     userEnvironment: readUserEnvironmentConfig(environment),
+    queueSingleflight: readQueueSingleflight(environment),
   }
   // Compare at label boundaries in both directions, including equality.
   if (
@@ -272,6 +278,14 @@ function readUserEnvironmentConfig(
       DEFAULTS.userEnvironmentRootDir,
     ),
   }
+}
+
+/** Only the exact value "1" enables Singleflight; unset, empty or "0" disables it, anything else is a configuration error. */
+export function readQueueSingleflight(environment: NodeJS.ProcessEnv): boolean {
+  const flag = environment.PEEPHOLE_QUEUE_SINGLEFLIGHT?.trim() ?? ""
+  if (flag !== "" && flag !== "0" && flag !== "1")
+    throw new Error("PEEPHOLE_QUEUE_SINGLEFLIGHT must be 0 or 1.")
+  return flag === "1"
 }
 
 /** Only the exact value "1" enables M11; unset, empty, or "0" disables it,

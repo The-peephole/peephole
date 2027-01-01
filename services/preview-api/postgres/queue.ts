@@ -7,6 +7,7 @@ import type {
   PreviewQueueLease,
 } from "../ports"
 import type { PostgresDatabase } from "./database"
+import { isSingleflightClaimConflict } from "./singleflight"
 
 interface QueueRow extends QueryResultRow {
   payload: QueuedPreviewJob
@@ -15,10 +16,133 @@ interface QueueRow extends QueryResultRow {
   queue_wait_ms: number | null
 }
 
+export interface PostgresPreviewQueueOptions {
+  /**
+   * Singleflight lease arbitration (docs/SINGLEFLIGHT_DESIGN.md 5.2): at most one job per cache key holds a lease.
+   * Off (default): the lease statement is exactly the one that existed before the feature and the claim column is
+   * neither read nor written.
+   */
+  readonly singleflight?: boolean
+}
+
+/**
+ * The lease statement. With `singleflight` off every inserted fragment is empty and the statement is the
+ * pre-feature one (tests pin that, whitespace aside).
+ *
+ * With it on, a candidate row is skipped while a sibling (same cache key, other job) holds the key:
+ *   - a LIVE leased sibling always holds it;
+ *   - a queued candidate (a follower) is also held back by an EXPIRED leased sibling, so nobody overtakes a leader
+ *     that has not been recovered yet (the expired row is itself a candidate and is recovered first);
+ *   - an expired leased candidate (a recovery) is held back by an expired sibling only when that sibling holds
+ *     the claim, so two expired legacy rows cannot block each other forever.
+ * The lease then records the claim; the partial unique index arbitrates two workers that choose two siblings at the
+ * same instant (one UPDATE fails with a unique violation of that index, see lease()). A payload without a
+ * well-formed cache key is never held back and never claims.
+ */
+function leaseStatement(singleflight: boolean): string {
+  const claimSelect = singleflight
+    ? `,
+            CASE
+              WHEN queue.payload->>'cacheKey' ~ '^[0-9a-f]{64}$'
+              THEN queue.payload->>'cacheKey'
+            END AS claim_key`
+    : ""
+  const siblingFilter = singleflight
+    ? `
+          AND NOT (
+            queue.payload->>'cacheKey' ~ '^[0-9a-f]{64}$'
+            AND EXISTS (
+              SELECT 1
+              FROM peephole_preview_queue AS sibling
+              WHERE sibling.job_id <> queue.job_id
+                AND sibling.status = 'leased'
+                AND sibling.payload->>'cacheKey' = queue.payload->>'cacheKey'
+                AND (
+                  sibling.lease_expires_at > lease_clock.lease_now
+                  OR queue.status = 'queued'
+                  OR sibling.singleflight_key = queue.payload->>'cacheKey'
+                )
+            )
+          )`
+    : ""
+  // the runnable condition: unchanged text when off; parenthesised as a whole when a further AND follows
+  const runnable = singleflight
+    ? `(
+            (
+              queue.status = 'queued'
+              AND queue.available_at <= lease_clock.lease_now
+            ) OR (
+              queue.status = 'leased'
+              AND queue.lease_expires_at <= lease_clock.lease_now
+            )
+          )`
+    : `(
+            queue.status = 'queued'
+            AND queue.available_at <= lease_clock.lease_now
+          ) OR (
+            queue.status = 'leased'
+            AND queue.lease_expires_at <= lease_clock.lease_now
+          )`
+  const claimSet = singleflight
+    ? `,
+            singleflight_key = candidate.claim_key`
+    : ""
+  return `
+        WITH lease_clock AS (
+          SELECT GREATEST($2::timestamptz, clock_timestamp()) AS lease_now
+        ), candidate AS (
+          SELECT queue.job_id, lease_clock.lease_now,
+            CASE queue.status
+              WHEN 'queued' THEN queue.available_at
+              ELSE queue.lease_expires_at
+            END AS runnable_since${claimSelect}
+          FROM peephole_preview_queue AS queue
+          CROSS JOIN lease_clock
+          WHERE ${runnable}${siblingFilter}
+          ORDER BY queue.available_at ASC, queue.created_at ASC
+          FOR UPDATE OF queue SKIP LOCKED
+          LIMIT 1
+        )
+        UPDATE peephole_preview_queue AS queue
+        SET status = 'leased',
+            lease_owner = $1,
+            lease_expires_at = candidate.lease_now
+              + ($3::double precision * interval '1 millisecond'),
+            attempts = queue.attempts + 1,
+            updated_at = candidate.lease_now${claimSet}
+        FROM candidate
+        WHERE queue.job_id = candidate.job_id
+        RETURNING queue.payload, queue.attempts,
+          -- Measured on the database clock only: lease_now may be the worker's
+          -- (possibly skewed) clock, which must not inflate the metric.
+          -- GREATEST ignores NULL (it would answer 0), so test for it first.
+          CASE
+            WHEN candidate.runnable_since IS NULL THEN NULL
+            ELSE GREATEST(
+              0,
+              EXTRACT(
+                EPOCH FROM (clock_timestamp() - candidate.runnable_since)
+              ) * 1000
+            )::double precision
+          END AS queue_wait_ms
+      `
+}
+
+export const LEASE_STATEMENT_FOR_TESTS = leaseStatement
+
 export class PostgresPreviewQueue
   implements PreviewQueue, PreviewQueueConsumer
 {
-  constructor(private readonly database: PostgresDatabase) {}
+  private readonly leaseText: string
+  private readonly singleflight: boolean
+
+  constructor(
+    private readonly database: PostgresDatabase,
+    options: PostgresPreviewQueueOptions = {},
+  ) {
+    this.singleflight = options.singleflight === true
+    this.leaseText = leaseStatement(this.singleflight)
+  }
 
   async enqueue(job: QueuedPreviewJob): Promise<void> {
     await this.database.query(
@@ -52,54 +176,22 @@ export class PostgresPreviewQueue
     leaseMs: number,
   ): Promise<PreviewQueueLease | null> {
     validateWorkerLease(workerId, leaseMs)
-    const result = await this.database.query<QueueRow>(
-      `
-        WITH lease_clock AS (
-          SELECT GREATEST($2::timestamptz, clock_timestamp()) AS lease_now
-        ), candidate AS (
-          SELECT queue.job_id, lease_clock.lease_now,
-            CASE queue.status
-              WHEN 'queued' THEN queue.available_at
-              ELSE queue.lease_expires_at
-            END AS runnable_since
-          FROM peephole_preview_queue AS queue
-          CROSS JOIN lease_clock
-          WHERE (
-            queue.status = 'queued'
-            AND queue.available_at <= lease_clock.lease_now
-          ) OR (
-            queue.status = 'leased'
-            AND queue.lease_expires_at <= lease_clock.lease_now
-          )
-          ORDER BY queue.available_at ASC, queue.created_at ASC
-          FOR UPDATE OF queue SKIP LOCKED
-          LIMIT 1
-        )
-        UPDATE peephole_preview_queue AS queue
-        SET status = 'leased',
-            lease_owner = $1,
-            lease_expires_at = candidate.lease_now
-              + ($3::double precision * interval '1 millisecond'),
-            attempts = queue.attempts + 1,
-            updated_at = candidate.lease_now
-        FROM candidate
-        WHERE queue.job_id = candidate.job_id
-        RETURNING queue.payload, queue.attempts,
-          -- Measured on the database clock only: lease_now may be the worker's
-          -- (possibly skewed) clock, which must not inflate the metric.
-          -- GREATEST ignores NULL (it would answer 0), so test for it first.
-          CASE
-            WHEN candidate.runnable_since IS NULL THEN NULL
-            ELSE GREATEST(
-              0,
-              EXTRACT(
-                EPOCH FROM (clock_timestamp() - candidate.runnable_since)
-              ) * 1000
-            )::double precision
-          END AS queue_wait_ms
-      `,
-      [workerId, now, leaseMs],
-    )
+    const run = () =>
+      this.database.query<QueueRow>(this.leaseText, [workerId, now, leaseMs])
+    let result
+    try {
+      result = await run()
+    } catch (error) {
+      if (!this.singleflight || !isSingleflightClaimConflict(error)) throw error
+      // Lost a race for a cache key against another worker's lease: the winner is committed now, so one
+      // new look skips that key. A second loss (yet another racer) is simply "nothing to lease now".
+      try {
+        result = await run()
+      } catch (second) {
+        if (!isSingleflightClaimConflict(second)) throw second
+        return null
+      }
+    }
     const row = result.rows[0]
 
     if (!row) return null

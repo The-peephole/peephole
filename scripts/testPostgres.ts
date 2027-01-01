@@ -41,6 +41,7 @@ async function main(explicitTestUrl: string) {
           "tests/postgresTemporaryDatabaseReaper.test.ts",
           "tests/postgresMetricsCollector.test.ts",
           "tests/postgresSingleflightSchema.test.ts",
+          "tests/postgresSingleflightQueue.test.ts",
         ],
         {
           stdio: "inherit",
