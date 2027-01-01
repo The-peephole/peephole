@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest"
 
 import {
+  BASELINE_REPETITIONS,
+  baselinePlan,
   FULL_PLAN,
   PILOT_MODES,
   buildsOverlap,
@@ -210,5 +212,65 @@ describe("per-job reading of the worker log", () => {
       cleanups: 0,
     })
     expect(correspondence([t]).ok).toBe(true)
+  })
+})
+
+describe("the official baseline plan", () => {
+  it("is 3 scenarios x 5 repetitions = 15 stages, each on a fresh server with W=2, interleaved A,B,C", () => {
+    const plan = baselinePlan()
+    expect(BASELINE_REPETITIONS).toBe(5)
+    expect(plan).toHaveLength(15)
+    expect(plan.every((s) => s.workers === 2 && s.scenarios.length === 1)).toBe(
+      true,
+    )
+    expect(
+      plan.map(
+        (s) =>
+          `${String(s.repetition)}${s.scenarios[0]?.name.slice(0, 1) ?? "?"}`,
+      ),
+    ).toEqual([
+      "1A",
+      "1B",
+      "1C",
+      "2A",
+      "2B",
+      "2C",
+      "3A",
+      "3B",
+      "3C",
+      "4A",
+      "4B",
+      "4C",
+      "5A",
+      "5B",
+      "5C",
+    ])
+    expect(planFor("baseline-w2")).toEqual(plan)
+  })
+  it("A and B use one cache key, C two; R is 2, 6, 2; every stage has its own key group so it is cold", () => {
+    const plan = baselinePlan()
+    const byName = (n: string) =>
+      plan
+        .filter((s) => s.scenarios[0]?.name.startsWith(n))
+        .map((s) => s.scenarios[0])
+    expect(byName("A").every((s) => s?.requests === 2 && s.keys === 1)).toBe(
+      true,
+    )
+    expect(byName("B").every((s) => s?.requests === 6 && s.keys === 1)).toBe(
+      true,
+    )
+    expect(byName("C").every((s) => s?.requests === 2 && s.keys === 2)).toBe(
+      true,
+    )
+    const groups = plan.map((s) => s.scenarios[0]?.keyGroup)
+    expect(new Set(groups).size).toBe(15)
+    expect(plan.every((s) => s.scenarios[0]?.cache === "cold")).toBe(true)
+  })
+  it("no baseline mode scenario exceeds R=6 or W=2", () => {
+    for (const stage of baselinePlan()) {
+      expect(stage.workers).toBeLessThanOrEqual(2)
+      for (const sc of stage.scenarios)
+        expect(sc.requests).toBeLessThanOrEqual(6)
+    }
   })
 })
