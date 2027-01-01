@@ -234,6 +234,9 @@ confirmed in milestone M3.) `/healthz` and `/readyz` are counted like any route;
 | `peephole_shared_preview_jobs_active` | G | `status` (5 non-terminal) | `count(*) ... WHERE status IN (...) GROUP BY status` | uses the status index |
 | `peephole_shared_inflight_duplicate_jobs` | G | - | surplus active jobs sharing a `cache_key` among the non-terminal set (`SUM(n-1)` over groups with `n>1`) | the non-terminal set is small; `cache_key` is never output |
 | `peephole_shared_inflight_duplicate_keys` | G | - | number of such groups | same |
+| `peephole_shared_executing_duplicate_jobs` | G | - | jobs past `queued` (fetching, installing, building, publishing) beyond the first for the same `cache_key` (`SUM(n-1)`); queued followers are not counted, so with Singleflight on it stays 0 except in the bounded overlap of an expired or abandoned leader | added with Singleflight |
+| `peephole_shared_executing_duplicate_keys` | G | - | number of such keys | same |
+| `peephole_shared_queue_blocked_same_key` | G | - | runnable queued static rows with a leased sibling of the same valid cache key (live, or expired and not yet recovered); reported only when the process runs with `PEEPHOLE_QUEUE_SINGLEFLIGHT=1`, otherwise 0 because nothing is held back | added with Singleflight; a process with another setting is not seen |
 | `peephole_shared_max_active_jobs_per_requester` | G | - | `max(n)` of active jobs grouped by requester | a single integer; no id |
 | `peephole_shared_artifact_cache_entries` | G | - | `count(*)` of `peephole_preview_artifacts` with a statement timeout | table is purged on expiry; if the timeout fires the value is marked unknown |
 | `peephole_shared_artifact_cache_expired_unpurged` | G | - | `count(*)` where `expires_at < now()` (index) | purge lag |
@@ -371,7 +374,7 @@ M5 as implemented is **471** (the plan said 476): the freshness series exist onl
 
 The original plan counted 442 after M4. M4 as implemented is **423**: +3 for the `delayed` queue state (a queued row whose `available_at` is still in the future is not waiting work), -4 for the GitHub quota and cache series and -18 for the freshness series of the three collectors that do not exist yet (they would report `runs_total 0` for something that never runs). The 22 series move to M5 (host collectors) and to the GitHub change; the full-v1 total stays 567. The test asserts 423 against the catalogue and this marker.
 
-<!-- series-count m1=151 m2=155 m3=353 m4=423 m5=471 m6=562 full-v1=572 cap=600 -->
+<!-- series-count m1=151 m2=155 m3=353 m4=423 m5=471 m6=565 full-v1=575 cap=600 -->
 
 Findings:
 

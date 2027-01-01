@@ -28,6 +28,16 @@ function scripted(
       rows.duplicates ?? [{ duplicate_jobs: "0", duplicate_keys: "0" }],
     ],
     [
+      SHARED_STATE_STATEMENTS.executingDuplicates,
+      rows.executingDuplicates ?? [
+        { duplicate_jobs: "0", duplicate_keys: "0" },
+      ],
+    ],
+    [
+      SHARED_STATE_STATEMENTS.blockedSameKey,
+      rows.blockedSameKey ?? [{ blocked: "0" }],
+    ],
+    [
       SHARED_STATE_STATEMENTS.perRequester,
       rows.perRequester ?? [{ max_active: "0" }],
     ],
@@ -80,6 +90,8 @@ describe("statements", () => {
     SHARED_STATE_STATEMENTS.fullstackQueue,
     SHARED_STATE_STATEMENTS.activeJobs,
     SHARED_STATE_STATEMENTS.duplicates,
+    SHARED_STATE_STATEMENTS.executingDuplicates,
+    SHARED_STATE_STATEMENTS.blockedSameKey,
     SHARED_STATE_STATEMENTS.perRequester,
     SHARED_STATE_STATEMENTS.artifactCache,
   ]
@@ -147,7 +159,7 @@ describe("readSharedState", () => {
       log.statements.slice(0, SHARED_STATE_STATEMENTS.setup.length),
     ).toEqual([...SHARED_STATE_STATEMENTS.setup])
     expect(log.statements).toHaveLength(
-      SHARED_STATE_STATEMENTS.setup.length + 6,
+      SHARED_STATE_STATEMENTS.setup.length + 7,
     )
   })
 
@@ -155,7 +167,7 @@ describe("readSharedState", () => {
     const { reader } = scripted()
     const facts = await readSharedState(reader)
     const gauges = sharedStateGauges(facts)
-    expect(gauges.length).toBe(20) // 2 families x 5, 5 statuses, 5 singles
+    expect(gauges.length).toBe(23) // 2 families x 5, 5 statuses, 8 singles
     for (const gauge of gauges) expect(gauge.value).toBe(0)
     expect(facts.activeByStatus).toEqual({
       queued: 0,
@@ -314,7 +326,7 @@ describe("as a collector", () => {
     expect(collector.name).toBe("shared_db")
     expect(collector.timeoutMs).toBeLessThan(collector.intervalMs)
     const names = new Set(collector.owned.map((s) => s.name))
-    expect(names.size).toBe(9)
+    expect(names.size).toBe(12)
     expect(collector.owned.some((s) => s.labels?.family === "backend")).toBe(
       true,
     )
@@ -366,5 +378,39 @@ describe("transaction options", () => {
       Promise.resolve(collector.collect(controller.signal)),
     ).rejects.toThrow()
     expect(seen).toBe(controller.signal)
+  })
+})
+
+describe("Singleflight gauges", () => {
+  it("executing duplicates count only jobs past queued and are separate from the in-flight duplicate gauges", async () => {
+    expect(SHARED_STATE_STATEMENTS.executingDuplicates).toMatch(
+      /status IN \('fetching', 'installing', 'building', 'publishing'\)/,
+    )
+    expect(SHARED_STATE_STATEMENTS.executingDuplicates).not.toMatch(/queued/)
+    const { reader } = scripted({
+      duplicates: [{ duplicate_jobs: "5", duplicate_keys: "2" }],
+      executingDuplicates: [{ duplicate_jobs: "1", duplicate_keys: "1" }],
+    })
+    const facts = await readSharedState(reader)
+    const gauges = sharedStateGauges(facts)
+    const value = (name: string) => gauges.find((g) => g.name === name)?.value
+    expect(value("peephole_shared_inflight_duplicate_jobs")).toBe(5)
+    expect(value("peephole_shared_executing_duplicate_jobs")).toBe(1)
+    expect(value("peephole_shared_executing_duplicate_keys")).toBe(1)
+  })
+  it("off: the blocked statement is never sent and the gauge is 0; on: it is asked, read only, and identifier free", async () => {
+    const off = scripted({ blockedSameKey: [{ blocked: "9" }] })
+    const offFacts = await readSharedState(off.reader)
+    expect(offFacts.queueBlockedSameKey).toBe(0)
+    expect(off.log.statements).not.toContain(
+      SHARED_STATE_STATEMENTS.blockedSameKey,
+    )
+    const on = scripted({ blockedSameKey: [{ blocked: "9" }] })
+    const onFacts = await readSharedState(on.reader, undefined, undefined, true)
+    expect(onFacts.queueBlockedSameKey).toBe(9)
+    expect(on.log.statements).toContain(SHARED_STATE_STATEMENTS.blockedSameKey)
+    expect(SHARED_STATE_STATEMENTS.blockedSameKey).not.toMatch(
+      /SELECT[^F]*job_id/,
+    )
   })
 })

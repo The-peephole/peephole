@@ -226,7 +226,7 @@ describe("the exposition", () => {
     const first = await scrape(port)
     expect(first.status).toBe(200)
     const families = parseExposition(first.text)
-    expect(families).toHaveLength(14 + 4 + 4 + 19 + 10 + 1)
+    expect(families).toHaveLength(14 + 4 + 4 + 22 + 10 + 1)
     const lineCount = first.text
       .split("\n")
       .filter((l) => l !== "" && !l.startsWith("#")).length
@@ -319,7 +319,7 @@ describe("failures stay inside the metrics endpoint", () => {
     const response = await scrape(port)
     expect(response.status).toBe(200)
     const families = parseExposition(response.text)
-    expect(families).toHaveLength(52)
+    expect(families).toHaveLength(55)
     expect(
       families.find((f) => f.name === "peephole_worker_jobs_started_total")
         ?.samples,
@@ -578,7 +578,7 @@ describe("request observers of the runtime (M3)", () => {
     )
     expect(response.text).toContain("peephole_http_requests_in_flight 1\n")
     expect(parseExposition(response.text)).toHaveLength(
-      14 + 4 + 4 + 19 + 10 + 1,
+      14 + 4 + 4 + 22 + 10 + 1,
     )
     const lines = response.text
       .split("\n")
