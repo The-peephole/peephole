@@ -68,7 +68,7 @@ async function toPublishing(
 }
 
 /**
- * What protects the job and the cache when a worker lost its lease but kept running (docs/SINGLEFLIGHT_DESIGN.md 5.6):
+ * What protects the job and the cache when a worker lost its lease but kept running (docs/SINGLEFLIGHT_DESIGN.md 5.4):
  * the recovery of the lease (a second start of the same job) fails the partial job, and from then on the stale
  * worker's completion is rejected inside the store's transaction, before anything is published.
  */

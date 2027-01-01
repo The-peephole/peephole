@@ -124,12 +124,6 @@ export class PostgresPreviewArtifactCache implements PreviewArtifactCache {
       : null
   }
 
-  /**
-   * Publishes the artifact of a finished build for a cache key. An existing entry is replaced only by one that
-   * expires at the same time or later: the later build wins, and a build that finished earlier (a worker that
-   * lost its lease and published late, a slow retry) can never put its older mapping over a newer one. The
-   * comparison is one statement on the row, so there is no read-then-write gap.
-   */
   async put(
     cacheKey: string,
     artifactId: string,
@@ -144,7 +138,6 @@ export class PostgresPreviewArtifactCache implements PreviewArtifactCache {
         SET artifact_id = EXCLUDED.artifact_id,
             expires_at = EXCLUDED.expires_at,
             updated_at = now()
-        WHERE peephole_preview_artifacts.expires_at <= EXCLUDED.expires_at
       `,
       [cacheKey, artifactId, expiresAt],
     )

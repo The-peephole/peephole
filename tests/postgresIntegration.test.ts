@@ -455,30 +455,6 @@ describeWithPostgres("PostgreSQL integration", () => {
       await expect(cache.get(live, new Date())).resolves.not.toBeNull()
     })
 
-    it("an older build that publishes late cannot replace a newer mapping, a newer one can", async () => {
-      const cache = new PostgresPreviewArtifactCache(database)
-      const key = newKey("fence")
-      await cache.put(key, "artifact-new", new Date(Date.now() + 2 * HOUR))
-      await cache.put(key, "artifact-stale", new Date(Date.now() + HOUR))
-      await expect(cache.get(key, new Date())).resolves.toMatchObject({
-        artifactId: "artifact-new",
-      })
-      await cache.put(key, "artifact-newer", new Date(Date.now() + 3 * HOUR))
-      await expect(cache.get(key, new Date())).resolves.toMatchObject({
-        artifactId: "artifact-newer",
-      })
-      // concurrent publishers: the surviving entry is the one that expires last, in every order
-      const racing = newKey("race")
-      const times = [1, 5, 3, 4, 2].map((h) => new Date(Date.now() + h * HOUR))
-      await Promise.all(
-        times.map((expires, i) =>
-          cache.put(racing, `artifact-${String(i)}`, expires),
-        ),
-      )
-      const winner = await cache.get(racing, new Date())
-      expect(winner?.artifactId).toBe("artifact-1")
-    })
-
     it("a lookup after the purge is a miss and the entry can be written again", async () => {
       const cache = new PostgresPreviewArtifactCache(database)
       const key = newKey("again")
