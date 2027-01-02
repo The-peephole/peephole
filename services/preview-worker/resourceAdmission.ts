@@ -27,6 +27,8 @@ export interface AdmissionProbes {
 }
 
 export interface AdmissionToken {
+  /** Check immediately before starting allocation; closed gates invalidate unstarted work. */
+  assertCanAllocate(): void
   /** Called only once the allocator's durable accounting covers this allocation. */
   markDiskDurable(): void
   /** Clean means no resource owned by this token remains; uncertainty closes the gate. */
@@ -180,6 +182,10 @@ export class ResourceAdmissionGate {
         let durable = false
         let released = false
         ticket.resolve({
+          assertCanAllocate: () => {
+            if (this.closed || released || durable)
+              throw new AdmissionError("closed")
+          },
           markDiskDurable: () => {
             if (released || durable)
               throw new Error("Invalid disk reservation transition")
@@ -213,12 +219,15 @@ export class ResourceAdmissionGate {
     let timer: unknown
     try {
       return await Promise.race([
-        Promise.all([
-          this.probes.disk(snapshot),
-          this.probes.memory(snapshot),
+        Promise.allSettled([
+          Promise.resolve().then(() => this.probes.disk(snapshot)),
+          Promise.resolve().then(() => this.probes.memory(snapshot)),
         ]).then(
-          ([disk, memory]) => disk === true && memory === true,
-          () => false,
+          ([disk, memory]) =>
+            disk?.status === "fulfilled" &&
+            disk.value === true &&
+            memory?.status === "fulfilled" &&
+            memory.value === true,
         ),
         new Promise<boolean>((resolve) => {
           timer = this.clock.setTimeout(() => {

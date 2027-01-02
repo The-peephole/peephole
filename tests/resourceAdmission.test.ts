@@ -1,5 +1,6 @@
 ﻿import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import {
+  AdmissionError,
   ResourceAdmissionGate,
   type AdmissionClock,
   type AdmissionSnapshot,
@@ -127,6 +128,65 @@ describe("resource admission", () => {
     await expect(gate.acquire(req())).rejects.toMatchObject({
       reason: "closed",
     })
+  })
+
+  it.each(["sync", "async"] as const)(
+    "waits for every probe after a %s failure and closes a stuck batch",
+    async (kind) => {
+      let finish!: (value: boolean) => void
+      const disk = vi.fn((): Promise<boolean> => {
+        if (kind === "sync") throw new Error("unavailable")
+        return Promise.reject(new Error("unavailable"))
+      })
+      const memory = vi.fn(
+        () =>
+          new Promise<boolean>((resolve) => {
+            finish = resolve
+          }),
+      )
+      const gate = create(disk, memory)
+      const pending = expect(gate.acquire(req())).rejects.toMatchObject({
+        reason: "closed",
+      })
+      await vi.advanceTimersByTimeAsync(29)
+      expect(disk).toHaveBeenCalledTimes(1)
+      expect(memory).toHaveBeenCalledTimes(1)
+      await vi.advanceTimersByTimeAsync(1)
+      await pending
+      finish(true)
+      await flush()
+      await expect(gate.acquire(req())).rejects.toMatchObject({
+        reason: "closed",
+      })
+      expect(disk).toHaveBeenCalledTimes(1)
+    },
+  )
+
+  it("polls boundedly after both probes settle with a shortage", async () => {
+    const disk = vi.fn(async () => false)
+    const memory = vi.fn(async () => true)
+    const gate = create(disk, memory)
+    const pending = gate.acquire(req())
+    const rejected = expect(pending).rejects.toMatchObject({ reason: "closed" })
+    await flush()
+    expect(disk).toHaveBeenCalledTimes(1)
+    await vi.advanceTimersByTimeAsync(19)
+    expect(disk).toHaveBeenCalledTimes(1)
+    await vi.advanceTimersByTimeAsync(1)
+    expect(disk).toHaveBeenCalledTimes(2)
+    gate.close()
+    await rejected
+  })
+
+  it("invalidates unstarted tokens on close but permits their safe release", async () => {
+    const gate = create()
+    const running = await gate.acquire(req())
+    const unstarted = await gate.acquire(req())
+    running.markDiskDurable()
+    gate.close()
+    expect(() => unstarted.assertCanAllocate()).toThrowError(AdmissionError)
+    unstarted.release(true)
+    running.release(true)
   })
 
   it("fails closed on unknown probes, uncertain cleanup and shutdown", async () => {
