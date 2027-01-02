@@ -445,7 +445,7 @@ export class PreviewControlPlane {
     const stored = await this.store.get(jobId)
     if (!stored) return false
     // A job past its own deadline is failed (RUNNER_TIMEOUT) here, not resurrected.
-    const current = await this.refreshExpiry(stored)
+    const current = await this.refreshExpiry(stored, fence)
     if (current.status !== "fetching") return false
 
     const now = this.now()
@@ -492,12 +492,40 @@ export class PreviewControlPlane {
   }
 
   /** Poll persistent state so cancellation also works across API/worker processes. */
-  async isWorkerJobActive(jobId: string): Promise<boolean> {
+  async isWorkerJobActive(jobId: string, fence?: LeaseFence): Promise<boolean> {
     const job = await this.store.get(jobId)
     return (
       job !== null &&
-      ACTIVE_STATUSES.has((await this.refreshExpiry(job)).status)
+      ACTIVE_STATUSES.has((await this.refreshExpiry(job, fence)).status)
     )
+  }
+
+  /** Revalidate a waiting attempt under the queue fence immediately before allocation. */
+  async isWorkerAttemptActive(
+    jobId: string,
+    fence?: LeaseFence,
+  ): Promise<boolean> {
+    let active = false
+    await this.store.update(
+      jobId,
+      (job) => {
+        if (
+          ACTIVE_STATUSES.has(job.status) &&
+          new Date(job.expiresAt).getTime() <= this.now().getTime()
+        ) {
+          return {
+            ...transition(job, "failed", this.now()),
+            errorCode: "RUNNER_TIMEOUT",
+            errorMessage: SAFE_ERROR_MESSAGES.RUNNER_TIMEOUT,
+          }
+        }
+        active = ACTIVE_STATUSES.has(job.status)
+        return job
+      },
+      this.onTerminal,
+      { fence },
+    )
+    return active
   }
 
   async failWorkerJob(
@@ -611,6 +639,7 @@ export class PreviewControlPlane {
 
   private async refreshExpiry(
     job: StoredPreviewJob,
+    fence?: LeaseFence,
   ): Promise<StoredPreviewJob> {
     if (new Date(job.expiresAt).getTime() > this.now().getTime()) {
       return job
@@ -645,6 +674,7 @@ export class PreviewControlPlane {
         return current
       },
       this.onTerminal,
+      { fence },
     )
   }
 }

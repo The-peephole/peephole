@@ -14,7 +14,12 @@ import {
   FakeSandboxProvisioner,
   FakeSourceArchiveFetcher,
 } from "../services/preview-worker/fakeAdapters"
-import { PreviewJobWorker } from "../services/preview-worker/worker"
+import {
+  PreviewJobWorker,
+  type PreviewJobWorkerOptions,
+} from "../services/preview-worker/worker"
+import { ResourceAdmissionGate } from "../services/preview-worker/resourceAdmission"
+import { InsufficientHostDiskSpaceError } from "../services/preview-worker/gvisor/sandboxDisk"
 import { PreviewControlPlane } from "../services/preview-api/controlPlane"
 import {
   FixedWindowPreviewQuota,
@@ -133,7 +138,7 @@ function harness(options: Options = {}) {
   const installer = new GatedInstaller()
   const builder = new FakeBuildExecutor(options.builderFailure ?? null)
   const publisher = new FakeArtifactPublisher()
-  const worker = () =>
+  const worker = (workerOptions: PreviewJobWorkerOptions = {}) =>
     new PreviewJobWorker(
       control,
       fetcher,
@@ -142,6 +147,7 @@ function harness(options: Options = {}) {
       builder,
       new FakeOutputResolver(output),
       publisher,
+      workerOptions,
     )
   async function drain(): Promise<number> {
     let runs = 0
@@ -175,7 +181,308 @@ function dequeue(h: ReturnType<typeof harness>): QueuedPreviewJob {
   return job
 }
 
+function admissionPolicy() {
+  const gate = new ResourceAdmissionGate(
+    { disk: async () => true, memory: async () => true },
+    {
+      now: () => performance.now(),
+      setTimeout: (fn, ms) => setTimeout(fn, ms),
+      clearTimeout: (id) => clearTimeout(id as ReturnType<typeof setTimeout>),
+    },
+    { pollMs: 20, probeTimeoutMs: 1000 },
+  )
+  return {
+    gate,
+    now: () => performance.now(),
+    waitBudgetMs: 10000,
+    minimumExecutionMs: 0,
+    retryDelayMs: 10,
+    diskBytes: 1,
+    memoryBytes: 1,
+    isCleanDiskShortage: (error: unknown) =>
+      error instanceof InsufficientHostDiskSpaceError,
+  }
+}
+
 describe("worker-side build cache recheck (static previews)", () => {
+  it.each(["budget", "closed"] as const)(
+    "does not allocate if %s changes while rechecking the job",
+    async (scenario) => {
+      const h = harness()
+      const admission = admissionPolicy()
+      let elapsed = 0
+      admission.now = () => performance.now() + elapsed
+      admission.minimumExecutionMs = 1000
+      let entered!: () => void
+      let release!: () => void
+      const waiting = new Promise<void>((resolve) => {
+        entered = resolve
+      })
+      const resume = new Promise<void>((resolve) => {
+        release = resolve
+      })
+      const check = h.control.isWorkerAttemptActive.bind(h.control)
+      vi.spyOn(h.control, "isWorkerAttemptActive").mockImplementation(
+        async (...args) => {
+          entered()
+          await resume
+          return check(...args)
+        },
+      )
+      await h.control.create(request, "request-0000000019", user(19))
+      const running = h.worker({ admission }).run(dequeue(h))
+      await waiting
+      if (scenario === "budget") elapsed = 10_000
+      else admission.gate.close()
+      release()
+      await running
+      expect(h.sandbox.allocatedIds).toHaveLength(0)
+      expect(h.publisher.calls).toHaveLength(0)
+    },
+  )
+  it("does not fail, allocate, or publish when the lease is lost while waiting", async () => {
+    const h = harness()
+    let entered!: () => void
+    const waiting = new Promise<void>((resolve) => {
+      entered = resolve
+    })
+    const gate = new ResourceAdmissionGate(
+      {
+        disk: async () => {
+          entered()
+          return false
+        },
+        memory: async () => true,
+      },
+      {
+        now: () => performance.now(),
+        setTimeout: (fn, ms) => setTimeout(fn, ms),
+        clearTimeout: (id) => clearTimeout(id as ReturnType<typeof setTimeout>),
+      },
+      { pollMs: 1000, probeTimeoutMs: 1000 },
+    )
+    const admission = { ...admissionPolicy(), gate }
+    const failures: string[] = []
+    await h.control.create(request, "request-0000000016", user(16))
+    const lost = new AbortController()
+    const running = h
+      .worker({
+        admission,
+        log: (event) => {
+          if (event.event === "job_failed") failures.push(event.event)
+        },
+      })
+      .run(dequeue(h), { signal: lost.signal, leaseUncertain: lost.signal })
+    await waiting
+    lost.abort()
+    expect(await running).toBe("lease_lost")
+    expect(h.sandbox.allocatedIds).toHaveLength(0)
+    expect(h.publisher.calls).toHaveLength(0)
+    expect(failures).toEqual([])
+  })
+  it("destroys an allocation returned after cancellation and never publishes", async () => {
+    const h = harness()
+    const admission = admissionPolicy()
+    let entered!: () => void
+    let release!: () => void
+    const started = new Promise<void>((resolve) => {
+      entered = resolve
+    })
+    const resume = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const allocate = h.sandbox.allocate.bind(h.sandbox)
+    vi.spyOn(h.sandbox, "allocate").mockImplementation(async (id) => {
+      entered()
+      await resume
+      return allocate(id)
+    })
+    await h.control.create(request, "request-0000000013", user(13))
+    const controller = new AbortController()
+    const running = h
+      .worker({ admission })
+      .run(dequeue(h), { signal: controller.signal })
+    await started
+    controller.abort()
+    release()
+    await running
+    expect(h.sandbox.allocatedIds).toHaveLength(1)
+    expect(h.sandbox.destroyedIds).toEqual(h.sandbox.allocatedIds)
+    expect(h.publisher.calls).toHaveLength(0)
+  })
+
+  it("closes admission after uncertain allocation cleanup", async () => {
+    const h = harness()
+    const admission = admissionPolicy()
+    vi.spyOn(h.sandbox, "allocate").mockRejectedValue(
+      new AggregateError([new Error("cleanup")]),
+    )
+    await h.control.create(request, "request-0000000014", user(14))
+    await h.worker({ admission }).run(dequeue(h))
+    await expect(
+      admission.gate.acquire({
+        diskBytes: 1,
+        memoryBytes: 1,
+        deadline: performance.now() + 1000,
+        minimumExecutionMs: 0,
+        signal: new AbortController().signal,
+      }),
+    ).rejects.toMatchObject({ reason: "closed" })
+  })
+
+  it("keeps admission closed when workspace destruction fails", async () => {
+    const h = harness()
+    const admission = admissionPolicy()
+    vi.spyOn(h.sandbox, "allocate").mockResolvedValue({
+      id: "owned-workspace",
+      destroy: async () => {
+        throw new Error("cleanup failed")
+      },
+    })
+    await h.control.create(request, "request-0000000017", user(17))
+    await expect(h.worker({ admission }).run(dequeue(h))).rejects.toThrow(
+      "cleanup failed",
+    )
+    await expect(
+      admission.gate.acquire({
+        diskBytes: 1,
+        memoryBytes: 1,
+        deadline: performance.now() + 1000,
+        minimumExecutionMs: 0,
+        signal: new AbortController().signal,
+      }),
+    ).rejects.toMatchObject({ reason: "closed" })
+  })
+
+  it("retries a clean typed disk shortage under the original attempt", async () => {
+    vi.useFakeTimers()
+    try {
+      const h = harness()
+      const admission = admissionPolicy()
+      const allocate = h.sandbox.allocate.bind(h.sandbox)
+      let refused!: () => void
+      const firstRefusal = new Promise<void>((resolve) => {
+        refused = resolve
+      })
+      let calls = 0
+      vi.spyOn(h.sandbox, "allocate").mockImplementation(async (id) => {
+        calls += 1
+        if (calls === 1) {
+          refused()
+          throw new InsufficientHostDiskSpaceError(0, 1)
+        }
+        return allocate(id)
+      })
+      await h.control.create(request, "request-0000000015", user(15))
+      const running = h.worker({ admission }).run(dequeue(h))
+      await firstRefusal
+      await vi.advanceTimersByTimeAsync(10)
+      await running
+      expect(calls).toBe(2)
+      expect(h.sandbox.allocatedIds).toHaveLength(1)
+      expect(h.sandbox.destroyedIds).toHaveLength(1)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it("counts admission waiting against the existing total job deadline", async () => {
+    vi.useFakeTimers()
+    try {
+      const h = harness()
+      const gate = new ResourceAdmissionGate(
+        { disk: async () => false, memory: async () => true },
+        {
+          now: () => performance.now(),
+          setTimeout: (fn, ms) => setTimeout(fn, ms),
+          clearTimeout: (id) =>
+            clearTimeout(id as ReturnType<typeof setTimeout>),
+        },
+        { pollMs: 20, probeTimeoutMs: 10 },
+      )
+      const job = await h.control.create(
+        request,
+        "request-0000000018",
+        user(18),
+      )
+      const running = h
+        .worker({
+          admission: { ...admissionPolicy(), gate },
+          totalJobTimeoutMs: 100,
+        })
+        .run(dequeue(h))
+      await vi.advanceTimersByTimeAsync(100)
+      await running
+      expect((await h.control.get(job.job.id, user(18))).errorCode).toBe(
+        "RUNNER_TIMEOUT",
+      )
+      expect(h.sandbox.allocatedIds).toHaveLength(0)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+  it("rechecks a cache filled during admission wait without allocating another sandbox", async () => {
+    const h = harness()
+    let reached!: () => void
+    const waiting = new Promise<void>((resolve) => {
+      reached = resolve
+    })
+    const gate = new ResourceAdmissionGate(
+      {
+        disk: async (s) => {
+          if (s.pendingDiskBytes > 0) reached()
+          return s.pendingDiskBytes === 0
+        },
+        memory: async () => true,
+      },
+      {
+        now: () => performance.now(),
+        setTimeout: (fn, ms) => setTimeout(fn, ms),
+        clearTimeout: (id) => clearTimeout(id as ReturnType<typeof setTimeout>),
+      },
+      { pollMs: 1000, probeTimeoutMs: 1000 },
+    )
+    const held = await gate.acquire({
+      diskBytes: 1,
+      memoryBytes: 1,
+      deadline: performance.now() + 10000,
+      minimumExecutionMs: 0,
+      signal: new AbortController().signal,
+    })
+    const first = await h.control.create(
+      request,
+      "request-0000000011",
+      user(11),
+    )
+    const second = await h.control.create(
+      request,
+      "request-0000000012",
+      user(12),
+    )
+    const job1 = dequeue(h)
+    const job2 = dequeue(h)
+    const pending = h
+      .worker({
+        admission: {
+          gate,
+          now: () => performance.now(),
+          waitBudgetMs: 10000,
+          minimumExecutionMs: 0,
+          retryDelayMs: 10,
+          diskBytes: 1,
+          memoryBytes: 1,
+          isCleanDiskShortage: () => false,
+        },
+      })
+      .run(job1)
+    await waiting
+    await h.worker().run(job2)
+    held.release(true)
+    await pending
+    expect(h.sandbox.allocatedIds).toHaveLength(1)
+    expect((await h.control.get(first.job.id, user(11))).status).toBe("ready")
+    expect((await h.control.get(second.job.id, user(12))).status).toBe("ready")
+  })
   it("W = 1: R identical requests from different requesters build once and every job becomes ready under its own id", async () => {
     const R = 6
     const h = harness()
