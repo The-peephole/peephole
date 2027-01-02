@@ -118,3 +118,15 @@ boundaries, no concurrency default change, heavy or system-changing runs only wi
 
 - Design only: `docs/RESOURCE_SCHEDULING_DESIGN.md`, based on `84cd49a`; #124 and #125 are merged. Proposed default-off process-local static-worker admission gate, with existing allocator and fencing authoritative. No product implementation, benchmark or default change in this work.
 - Local admission holds a worker slot and its first lease attempt; it cannot coordinate backend workers or other processes. Memory thresholds, bounded wait and real-host approval remain open. W=4/R=12 is not authorized by this design.
+
+## Resource Scheduling implementation baseline (2027-01-02)
+
+- #127 and #128 are merged at `27e8f46` and `6aae8b7`: process-local gate and static-worker injection seams, with allocation-time deadline and closed-gate checks. Production does not wire admission at this baseline. Singleflight remains default OFF.
+- The memory probe/configuration, metrics and controlled verification harness are proposed separately in #129–#131. They are not real-host performance or isolation evidence. Any enablement, numeric policy and real-host run require separate review and approval.
+
+## Resource Scheduling follow-up (2027-01-03)
+
+- #132 separated the admission wait deadline from the total job deadline (squash `7d588c78ca8c86572af00b75f2c34772228da1e7`). #129 wired the opt-in memory probe and static-worker admission in production (squash `d5ceb6c69c80b37eddd097481b35b2150b2a7600`). Resource Scheduling and Singleflight remain OFF by default. Memory accounting is advisory, process-local and limited to visible cgroup ancestors; it is not a host-wide reservation.
+- The staged host protocol is in `docs/RESOURCE_SCHEDULING_VERIFICATION.md`. Synthetic tests are not real-host evidence, and an executable host driver and separate approval are still required. Existing evidence and foreign host state must be preserved.
+
+- #130 added bounded admission metrics (squash `6cc1d5e610230171333141ce3e473168d9e812d9`): 585 total series against the 600-series cap. Refusals are sampled probe outcomes, not counts of unique jobs.
