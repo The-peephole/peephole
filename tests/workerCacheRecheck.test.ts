@@ -404,6 +404,36 @@ describe("worker-side build cache recheck (static previews)", () => {
     }
   })
 
+  it("does not renew the admission wait deadline after clean allocation refusals", async () => {
+    vi.useFakeTimers()
+    try {
+      const h = harness()
+      const admission = {
+        ...admissionPolicy(),
+        waitBudgetMs: 20_000,
+        minimumExecutionMs: 120_000,
+        retryDelayMs: 5_000,
+      }
+      const allocate = vi
+        .spyOn(h.sandbox, "allocate")
+        .mockRejectedValue(new InsufficientHostDiskSpaceError(0, 1))
+      const job = await h.control.create(
+        request,
+        "request-0000000021",
+        user(21),
+      )
+      const running = h.worker({ admission }).run(dequeue(h))
+      await vi.advanceTimersByTimeAsync(20_000)
+      await running
+      expect(allocate).toHaveBeenCalledTimes(4)
+      expect((await h.control.get(job.job.id, user(21))).errorCode).toBe(
+        "RUNNER_UNAVAILABLE",
+      )
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it("counts admission waiting against the existing total job deadline", async () => {
     vi.useFakeTimers()
     try {
