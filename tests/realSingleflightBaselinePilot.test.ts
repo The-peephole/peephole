@@ -68,6 +68,17 @@ const MODE_RESOLUTION: { mode: PilotMode } | { error: string } = (() => {
 const MODE: PilotMode =
   "mode" in MODE_RESOLUTION ? MODE_RESOLUTION.mode : "w2-start"
 const RUN_TAG = String(Date.now())
+/**
+ * The queue Singleflight switch of the server under test, from PEEPHOLE_P5_QUEUE_SINGLEFLIGHT ("1" on; unset or "0" off;
+ * anything else is refused before a server exists). It is the ONLY difference between the official OFF baseline runs and
+ * the ON runs; it is recorded in the context line and in every row.
+ */
+const QUEUE_SINGLEFLIGHT = ((): "0" | "1" => {
+  const value = process.env.PEEPHOLE_P5_QUEUE_SINGLEFLIGHT
+  if (value === undefined || value === "" || value === "0") return "0"
+  if (value === "1") return "1"
+  throw new Error("PEEPHOLE_P5_QUEUE_SINGLEFLIGHT must be unset, 0 or 1")
+})()
 const POLL_MS = 100
 const COLLECTOR_INTERVAL_MS = 15_000
 const MAINTENANCE_MS = 30_000
@@ -98,7 +109,7 @@ describe.skipIf(!ENABLED)(
         run = await prepareRealRun(process.env)
         const r = run
         process.stdout.write(
-          `[p5-pilot-context] ${JSON.stringify({ mode: MODE, productSha: r.sourceSha, fixtureRepository: `${PRODUCTION_SMOKE_REPOSITORY.owner}/${PRODUCTION_SMOKE_REPOSITORY.name}`, fixtureSha: PRODUCTION_SMOKE_REPOSITORY.commitSha, entryPath: "PostgresPreviewJobStore.createOrGet (no HTTP API)", pollMs: POLL_MS, latencyMeaning: "DB submit to terminal state observed by polling the job row", collectorIntervalMs: COLLECTOR_INTERVAL_MS, node: process.version })}\n`,
+          `[p5-pilot-context] ${JSON.stringify({ mode: MODE, queueSingleflight: QUEUE_SINGLEFLIGHT, productSha: r.sourceSha, fixtureRepository: `${PRODUCTION_SMOKE_REPOSITORY.owner}/${PRODUCTION_SMOKE_REPOSITORY.name}`, fixtureSha: PRODUCTION_SMOKE_REPOSITORY.commitSha, entryPath: "PostgresPreviewJobStore.createOrGet (no HTTP API)", pollMs: POLL_MS, latencyMeaning: "DB submit to terminal state observed by polling the job row", collectorIntervalMs: COLLECTOR_INTERVAL_MS, node: process.version })}\n`,
         )
         const scrape = async (port: number): Promise<string | null> => {
           const response = await rawGet(port, {}, 5_000)
@@ -119,6 +130,7 @@ describe.skipIf(!ENABLED)(
             overrides: {
               PEEPHOLE_WORKER_CONCURRENCY: String(stage.workers),
               PEEPHOLE_MAINTENANCE_INTERVAL_MS: String(MAINTENANCE_MS),
+              PEEPHOLE_QUEUE_SINGLEFLIGHT: QUEUE_SINGLEFLIGHT,
             },
           })
           const listening =
@@ -218,6 +230,9 @@ describe.skipIf(!ENABLED)(
             const free0 = Number(stats0.bavail) * Number(stats0.bsize)
             let maxDupJobs: number | null = null
             let maxDupKeys: number | null = null
+            let maxExecDupJobs: number | null = null
+            let maxExecDupKeys: number | null = null
+            let maxBlockedSameKey: number | null = null
             let maxLeasesMetric: number | null = null
             let maxAllocMetric: number | null = null
             let maxLeasesTruth = 0
@@ -261,6 +276,24 @@ describe.skipIf(!ENABLED)(
                       text,
                       "peephole_shared_inflight_duplicate_keys",
                     ),
+                  )
+                  maxExecDupJobs = maxOf(
+                    maxExecDupJobs,
+                    seriesValue(
+                      text,
+                      "peephole_shared_executing_duplicate_jobs",
+                    ),
+                  )
+                  maxExecDupKeys = maxOf(
+                    maxExecDupKeys,
+                    seriesValue(
+                      text,
+                      "peephole_shared_executing_duplicate_keys",
+                    ),
+                  )
+                  maxBlockedSameKey = maxOf(
+                    maxBlockedSameKey,
+                    seriesValue(text, "peephole_shared_queue_blocked_same_key"),
                   )
                   maxLeasesMetric = maxOf(
                     maxLeasesMetric,
@@ -478,6 +511,23 @@ describe.skipIf(!ENABLED)(
                 .length,
               dupJobsMaxObservedLowerBound: maxDupJobs,
               dupKeysMaxObservedLowerBound: maxDupKeys,
+              queueSingleflight: QUEUE_SINGLEFLIGHT,
+              // the three Singleflight gauges as sampled every second (the collector itself refreshes every 15 s:
+              // a short overlap or block between two collector runs is NOT seen; null = never observed)
+              execDupJobsMaxObservedLowerBound: maxExecDupJobs,
+              execDupKeysMaxObservedLowerBound: maxExecDupKeys,
+              blockedSameKeyMaxObservedLowerBound: maxBlockedSameKey,
+              leasesFinishedLog: mine.filter(
+                (l) => l.event === "lease_finished",
+              ).length,
+              maxLeaseAttemptLog: mine.reduce(
+                (m, l) =>
+                  Math.max(
+                    m,
+                    l.event === "lease_finished" ? (l.attempt ?? 0) : 0,
+                  ),
+                0,
+              ),
               queueWaitSecondsPerJob: queueWaits.map((v) =>
                 Number(v.toFixed(2)),
               ),
