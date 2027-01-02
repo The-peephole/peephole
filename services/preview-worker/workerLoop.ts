@@ -199,11 +199,16 @@ export class PreviewWorkerLoop {
         // the lease this run works under: every state change is checked against it on the database
         fence: { workerId: this.workerId, attempt: lease.attempts },
         signal,
+        leaseUncertain: controller.signal,
         recovered,
         abandon,
         ...(queueWaitMs === undefined ? {} : { queueWaitMs }),
       })
-      if (result === "lease_lost") {
+      // Do not acknowledge while an outstanding renewal might report loss.
+      stopped = true
+      clearTimeout(timer)
+      await renewal
+      if (result === "lease_lost" || controller.signal.aborted) {
         // The run ended because its lease is gone, not because the job is done. An acknowledge by owner and attempt would
         // delete the queue row of an unfinished job (it does not look at expiry), and nobody could recover it. The row
         // is left exactly as it is: its current holder, or the next worker after it expires, decides. Logged as the
@@ -222,6 +227,13 @@ export class PreviewWorkerLoop {
         lease.attempts,
       )
     } catch (error) {
+      stopped = true
+      clearTimeout(timer)
+      await renewal
+      if (controller.signal.aborted) {
+        logger.leaseFinished("acknowledge_lost", leaseStartedAt, lease.attempts)
+        throw error
+      }
       const availableAt = new Date(this.now().getTime() + this.retryDelayMs)
       const releasing = this.queue.release(
         lease.job.jobId,

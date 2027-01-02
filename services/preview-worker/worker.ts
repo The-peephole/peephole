@@ -13,6 +13,7 @@ import type { PreviewControlPlane } from "../preview-api/controlPlane"
 import { isLeaseLost } from "../preview-api/errors"
 import type { LeaseFence } from "../preview-api/ports"
 import { DEFAULT_RUNNER_TIMEOUTS } from "../../core/runner/runnerLimits"
+import type { AdmissionToken, ResourceAdmissionGate } from "./resourceAdmission"
 import type {
   ArtifactPublisher,
   BuildExecutor,
@@ -37,6 +38,17 @@ export interface PreviewJobWorkerOptions {
   outputLimits?: OutputLimits
   cancellationPollMs?: number
   totalJobTimeoutMs?: number
+  /** Explicitly injected test/experimental policy; production does not configure it. */
+  admission?: {
+    gate: ResourceAdmissionGate
+    now: () => number
+    waitBudgetMs: number
+    minimumExecutionMs: number
+    retryDelayMs: number
+    diskBytes: number
+    memoryBytes: number
+    isCleanDiskShortage: (error: unknown) => boolean
+  }
   cleanup?: (job: QueuedPreviewJob) => void | Promise<void>
 }
 
@@ -55,6 +67,7 @@ export interface PreviewJobRunOptions {
    */
   fence?: LeaseFence
   signal?: AbortSignal
+  leaseUncertain?: AbortSignal
   recovered?: boolean
   abandon?: boolean
   queueWaitMs?: number
@@ -103,7 +116,13 @@ export class PreviewJobWorker {
     })
     log.jobStarted(options.queueWaitMs)
     const startedAt = log.now()
+    const admission = this.options.admission
+    const totalMs =
+      this.options.totalJobTimeoutMs ??
+      DEFAULT_RUNNER_TIMEOUTS.totalJobTimeoutMs
+    const admissionJobStart = admission?.now()
     let workspace: PreviewWorkspace | undefined
+    let admissionToken: AdmissionToken | undefined
     const controller = new AbortController()
     const signal = options.signal
       ? AbortSignal.any([options.signal, controller.signal])
@@ -115,7 +134,7 @@ export class PreviewJobWorker {
     const timeout = setTimeout(() => {
       timedOut = true
       controller.abort(new Error("Preview job exceeded its total time limit."))
-    }, this.options.totalJobTimeoutMs ?? DEFAULT_RUNNER_TIMEOUTS.totalJobTimeoutMs)
+    }, totalMs)
     timeout.unref()
     const check = async () => {
       try {
@@ -155,9 +174,64 @@ export class PreviewJobWorker {
       // Cancelled or expired jobs must not cost a sandbox: isWorkerJobActive also applies
       // the job deadline, which startWorkerJob does not.
       if (!(await this.controlPlane.isWorkerJobActive(queued.jobId))) return
-      const allocationStartedAt = log.now()
-      workspace = await this.sandbox.allocate(queued.jobId)
-      log.sandboxAllocated(allocationStartedAt)
+      if (admission && admissionJobStart !== undefined) {
+        const deadline = Math.min(
+          admissionJobStart + totalMs,
+          admission.now() + admission.waitBudgetMs,
+        )
+        for (;;) {
+          admissionToken = await admission.gate.acquire({
+            diskBytes: admission.diskBytes,
+            memoryBytes: admission.memoryBytes,
+            deadline,
+            minimumExecutionMs: admission.minimumExecutionMs,
+            signal,
+          })
+          signal.throwIfAborted()
+          if (!(await this.controlPlane.isWorkerJobActive(queued.jobId))) return
+          signal.throwIfAborted()
+          const filled = await this.controlPlane.completeFromCache(
+            queued.jobId,
+            options.fence,
+          )
+          if (filled) {
+            log.cacheRecheck("reused")
+            log.jobCompleted(startedAt)
+            return
+          }
+          signal.throwIfAborted()
+          const allocationStartedAt = log.now()
+          try {
+            workspace = await this.sandbox.allocate(queued.jobId)
+          } catch (error) {
+            let cleanShortage = false
+            try {
+              cleanShortage = admission.isCleanDiskShortage(error) === true
+            } catch {
+              // An unclassifiable failure cannot establish safe cleanup.
+            }
+            admissionToken.release(cleanShortage)
+            admissionToken = undefined
+            if (!cleanShortage) throw error
+            signal.throwIfAborted()
+            const remaining =
+              deadline - admission.minimumExecutionMs - admission.now()
+            if (remaining <= 0) throw error
+            await admissionRetryDelay(
+              Math.min(admission.retryDelayMs, Math.ceil(remaining)),
+              signal,
+            )
+            continue
+          }
+          admissionToken.markDiskDurable()
+          log.sandboxAllocated(allocationStartedAt)
+          break
+        }
+      } else {
+        const allocationStartedAt = log.now()
+        workspace = await this.sandbox.allocate(queued.jobId)
+        log.sandboxAllocated(allocationStartedAt)
+      }
       signal.throwIfAborted()
       await this.runPipeline(
         { ...queued, plan },
@@ -170,7 +244,8 @@ export class PreviewJobWorker {
     } catch (error) {
       // A run that lost its lease is not a failed job: the attempt that holds the lease decides the job's fate.
       // Nothing is logged as a failure and nothing is written; the workspace is still cleaned in finally.
-      if (isLeaseLost(error)) return "lease_lost"
+      if (isLeaseLost(error) || options.leaseUncertain?.aborted)
+        return "lease_lost"
       const code: PreviewJobErrorCode = timedOut
         ? "RUNNER_TIMEOUT"
         : signal.aborted
@@ -192,11 +267,9 @@ export class PreviewJobWorker {
       clearTimeout(timeout)
       clearTimeout(poll)
       await checking
-      try {
-        if (workspace) await destroyWorkspace(workspace, log)
-      } finally {
-        await this.options.cleanup?.(queued)
-      }
+      await destroyAndRelease(workspace, log, admissionToken, () =>
+        this.options.cleanup?.(queued),
+      )
     }
   }
 
@@ -274,6 +347,43 @@ export class PreviewJobWorker {
     await this.controlPlane.complete(jobId, published.artifactId, fence)
     log.jobCompleted(startedAt)
   }
+}
+
+async function destroyAndRelease(
+  workspace: PreviewWorkspace | undefined,
+  log: WorkerJobLogger,
+  token: AdmissionToken | undefined,
+  cleanup: () => void | Promise<void>,
+): Promise<void> {
+  try {
+    try {
+      if (workspace) await destroyWorkspace(workspace, log)
+    } finally {
+      await cleanup()
+    }
+  } catch (error) {
+    token?.release(false)
+    throw error
+  }
+  token?.release(true)
+}
+
+function admissionRetryDelay(ms: number, signal: AbortSignal): Promise<void> {
+  if (!Number.isSafeInteger(ms) || ms < 1)
+    throw new RangeError("Invalid admission retry delay")
+  signal.throwIfAborted()
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", abort)
+      resolve()
+    }, ms)
+    const abort = () => {
+      clearTimeout(timer)
+      reject(signal.reason)
+    }
+    signal.addEventListener("abort", abort, { once: true })
+    if (signal.aborted) abort()
+  })
 }
 
 async function destroyWorkspace(
