@@ -10,6 +10,7 @@ import {
 } from "../preview-worker/gvisor/sandboxDisk"
 
 export interface ProductionConfig {
+  resourceAdmission: ResourceAdmissionConfig
   /**
    * Singleflight lease arbitration on the static job queue (docs/SINGLEFLIGHT_DESIGN.md). Off unless
    * PEEPHOLE_QUEUE_SINGLEFLIGHT is exactly "1"; set it the same on every worker process.
@@ -63,6 +64,59 @@ export interface ProductionConfig {
   userEnvironment: UserEnvironmentProductionConfig
 }
 
+export type ResourceAdmissionConfig =
+  | { enabled: false }
+  | {
+      enabled: true
+      hostReserveBytes: number
+      futureGrowthBytes: number
+      waitBudgetMs: number
+      minimumExecutionMs: number
+    }
+
+function readResourceAdmission(
+  environment: NodeJS.ProcessEnv,
+): ResourceAdmissionConfig {
+  const flag = environment.PEEPHOLE_RESOURCE_ADMISSION
+  if (flag === undefined || flag === "" || flag === "0")
+    return { enabled: false }
+  if (flag !== "1") throw new Error("Invalid PEEPHOLE_RESOURCE_ADMISSION")
+  const required = (name: string, min: number, max: number): number => {
+    const value = environment[name]
+    if (value === undefined || !/^[0-9]+$/.test(value))
+      throw new Error(`Invalid ${name}`)
+    const result = Number(value)
+    if (!Number.isSafeInteger(result) || result < min || result > max)
+      throw new Error(`Invalid ${name}`)
+    return result
+  }
+  const hostReserveBytes = required(
+    "PEEPHOLE_RESOURCE_HOST_RESERVE_BYTES",
+    268435456,
+    68719476736,
+  )
+  const futureGrowthBytes = required(
+    "PEEPHOLE_RESOURCE_FUTURE_GROWTH_BYTES",
+    67108864,
+    1073741824,
+  )
+  const waitBudgetMs = required("PEEPHOLE_RESOURCE_WAIT_MS", 1000, 120000)
+  const minimumExecutionMs = required(
+    "PEEPHOLE_RESOURCE_MIN_EXECUTION_MS",
+    1000,
+    179000,
+  )
+  if (waitBudgetMs + minimumExecutionMs > 180000)
+    throw new Error("Invalid resource admission time budgets")
+  return {
+    enabled: true,
+    hostReserveBytes,
+    futureGrowthBytes,
+    waitBudgetMs,
+    minimumExecutionMs,
+  }
+}
+
 export interface UserEnvironmentProductionConfig {
   enabled: boolean
   rootDir: string
@@ -112,6 +166,7 @@ export function readProductionConfig(
     DEFAULTS.trustedRegistrableDomain,
   )
   const config = {
+    resourceAdmission: readResourceAdmission(environment),
     trustedRegistrableDomain,
     trustedAppOrigin: validateTrustedAppOrigin(
       environment.PEEPHOLE_TRUSTED_APP_ORIGIN ?? DEFAULTS.trustedAppOrigin,

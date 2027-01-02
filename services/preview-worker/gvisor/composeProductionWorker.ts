@@ -1,4 +1,4 @@
-import { PreviewJobWorker } from "../worker"
+import { PreviewJobWorker, type PreviewJobWorkerOptions } from "../worker"
 import type { WorkerLogEvent } from "../workerLog"
 import { ArchiveByteStore } from "../local/archiveByteStore"
 import { CommandExecutionError } from "../local/commandRunner"
@@ -24,6 +24,7 @@ import type { SandboxDiskManager } from "./sandboxDisk"
 export { CommandExecutionError }
 
 export interface ComposeProductionWorkerOptions {
+  admission?: PreviewJobWorkerOptions["admission"]
   /** A prepared, read-only Node + npm rootfs tree -- see
    * scripts/gvisor/build-base-rootfs.sh. Production must always point this
    * at /var/lib/peephole/base-rootfs (services/production/config.ts's
@@ -123,6 +124,7 @@ export function composeProductionWorker(
     }),
     {
       log: options.log,
+      admission: options.admission,
       cleanup: (job) => {
         byteStore.delete(job.repository.commitSha)
         extraction.delete(job.jobId)
