@@ -215,6 +215,20 @@ describe("per-job reading of the worker log", () => {
   })
 })
 
+describe("the control plan", () => {
+  it("is one repetition of A, B and C on fresh servers with W=2", () => {
+    const plan = planFor("control-w2")
+    expect(plan.map((stage) => stage.scenarios[0]?.name)).toEqual([
+      "A-same-R2-cold",
+      "B-same-R6-cold",
+      "C-diff-R2-cold",
+    ])
+    expect(
+      plan.every((stage) => stage.workers === 2 && stage.repetition === 1),
+    ).toBe(true)
+  })
+})
+
 describe("the official baseline plan", () => {
   it("is 3 scenarios x 5 repetitions = 15 stages, each on a fresh server with W=2, interleaved A,B,C", () => {
     const plan = baselinePlan()

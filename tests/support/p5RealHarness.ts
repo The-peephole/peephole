@@ -158,6 +158,7 @@ export interface WorkerLogLine {
   readonly durationMs?: number
   readonly durationKnown?: boolean
   readonly recovered?: boolean
+  readonly attempt?: number
 }
 export function parseWorkerLog(lines: readonly string[]): WorkerLogLine[] {
   const out: WorkerLogLine[] = []
