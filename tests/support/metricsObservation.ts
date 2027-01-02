@@ -1,4 +1,4 @@
-/**
+﻿/**
  * Metrics observations for the real-server readiness harness (M2).
  *
  * Opt-in on top of tests/realServerReadiness.test.ts through
@@ -279,9 +279,10 @@ const EXPOSITION_TYPE = "text/plain; version=0.0.4; charset=utf-8"
  * gauges the collectors have not set (or that are stale) are omitted, never
  * zero, up to the 565 of the catalogue.
  */
-const EXPECTED_FAMILIES = 55
-const MIN_SAMPLES = 488
-const MAX_SAMPLES = 565
+// Resource Scheduling adds three families and 19 always-present samples (20 maximum).
+const EXPECTED_FAMILIES = 58
+const MIN_SAMPLES = 507
+const MAX_SAMPLES = 585
 
 /** Judges the text with the strict parser, never with the formatter's own view. */
 export function inspectExposition(

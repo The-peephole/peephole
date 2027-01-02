@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from "vitest"
+﻿import { afterEach, describe, expect, it, vi } from "vitest"
 
 import type { HostDiskSource } from "../services/observability/hostCollectors"
 import { composeMetricsRuntime } from "../services/observability/metricsRuntime"
@@ -138,7 +138,7 @@ describe("host collectors and observers inside the metrics runtime", () => {
         ) === 1 &&
         t.includes("peephole_maintenance_tick_age_seconds"),
     )
-    expect(parseExposition(text)).toHaveLength(55)
+    expect(parseExposition(text)).toHaveLength(58)
     expect(valueOf(text, "peephole_host_sandbox_allocations")).toBe(3)
     expect(valueOf(text, "peephole_host_sandbox_reserved_outside_bytes")).toBe(
       4_096,
@@ -161,7 +161,7 @@ describe("host collectors and observers inside the metrics runtime", () => {
     }
     expect(
       text.split("\n").filter((l) => l !== "" && !l.startsWith("#")).length,
-    ).toBeLessThanOrEqual(565)
+    ).toBeLessThanOrEqual(585)
     expect(text).not.toContain("statfs failed")
   })
 

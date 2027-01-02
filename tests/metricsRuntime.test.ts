@@ -1,4 +1,4 @@
-import net from "node:net"
+﻿import net from "node:net"
 import { createServer as createHttpServer } from "node:http"
 import type { Server } from "node:http"
 import { afterEach, describe, expect, it, vi } from "vitest"
@@ -226,12 +226,12 @@ describe("the exposition", () => {
     const first = await scrape(port)
     expect(first.status).toBe(200)
     const families = parseExposition(first.text)
-    expect(families).toHaveLength(14 + 4 + 4 + 22 + 10 + 1)
+    expect(families).toHaveLength(14 + 4 + 4 + 22 + 10 + 1 + 3)
     const lineCount = first.text
       .split("\n")
       .filter((l) => l !== "" && !l.startsWith("#")).length
     // no collector has run yet: only the always-present series (the 9 collector run counters are real zeros)
-    expect(lineCount).toBe(188 + 3 + 1 + 198 + 15 + 29 + 54)
+    expect(lineCount).toBe(188 + 3 + 1 + 198 + 15 + 29 + 54 + 19)
     expect(first.text).toContain("peephole_worker_jobs_started_total 1\n")
     expect(first.text).toContain(
       'peephole_worker_job_errors_total{code="BUILD_FAILED"} 1\n',
@@ -319,7 +319,7 @@ describe("failures stay inside the metrics endpoint", () => {
     const response = await scrape(port)
     expect(response.status).toBe(200)
     const families = parseExposition(response.text)
-    expect(families).toHaveLength(55)
+    expect(families).toHaveLength(58)
     expect(
       families.find((f) => f.name === "peephole_worker_jobs_started_total")
         ?.samples,
@@ -578,11 +578,11 @@ describe("request observers of the runtime (M3)", () => {
     )
     expect(response.text).toContain("peephole_http_requests_in_flight 1\n")
     expect(parseExposition(response.text)).toHaveLength(
-      14 + 4 + 4 + 22 + 10 + 1,
+      14 + 4 + 4 + 22 + 10 + 1 + 3,
     )
     const lines = response.text
       .split("\n")
       .filter((l) => l !== "" && !l.startsWith("#")).length
-    expect(lines).toBe(488)
+    expect(lines).toBe(507)
   })
 })
