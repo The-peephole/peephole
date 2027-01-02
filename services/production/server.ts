@@ -343,6 +343,7 @@ async function main(): Promise<void> {
   // M6: the end-to-end latency observer exists only when metrics are on
   if (metrics.preview)
     composition.controlPlane.setLatencyObserver(metrics.preview)
+  resourceAdmission?.gate.setObserver(metrics.resourceAdmission)
 
   const worker = composeProductionWorker(composition.controlPlane, {
     admission: resourceAdmission,

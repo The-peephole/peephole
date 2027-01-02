@@ -26,6 +26,21 @@ export interface AdmissionProbes {
   memory(snapshot: AdmissionSnapshot): Promise<boolean>
 }
 
+export type AdmissionOutcome =
+  | "granted"
+  | "timeout"
+  | "aborted"
+  | "closed"
+  | "disk"
+  | "memory"
+  | "both"
+  | "unknown"
+export interface AdmissionObserver {
+  waiting(count: number): void
+  outcome(outcome: AdmissionOutcome): void
+  waited(seconds: number): void
+}
+
 export interface AdmissionToken {
   /** Check immediately before starting allocation; closed gates invalidate unstarted work. */
   assertCanAllocate(): void
@@ -49,6 +64,7 @@ type Ticket = {
   onAbort: () => void
   timer: unknown
   done: boolean
+  startedAt: number
 }
 
 /** FIFO, one asynchronous decision at a time. Not a host-wide reservation. */
@@ -60,6 +76,7 @@ export class ResourceAdmissionGate {
   private pumping = false
   private closed = false
   private poll: unknown | undefined
+  private observer: AdmissionObserver | undefined
 
   constructor(
     private readonly probes: AdmissionProbes,
@@ -68,6 +85,28 @@ export class ResourceAdmissionGate {
   ) {
     positive(policy.pollMs)
     positive(policy.probeTimeoutMs)
+  }
+
+  setObserver(observer: AdmissionObserver | undefined): void {
+    this.observer = observer
+    this.observe((o) => o.waiting(this.tickets.length))
+  }
+
+  private observe(action: (observer: AdmissionObserver) => void): void {
+    try {
+      if (this.observer) action(this.observer)
+    } catch {
+      /* instrumentation cannot change scheduling */
+    }
+  }
+
+  private observeFinish(ticket: Ticket, outcome: AdmissionOutcome): void {
+    this.observe((o) => {
+      o.waiting(this.tickets.length)
+      o.outcome(outcome)
+      const seconds = (this.clock.now() - ticket.startedAt) / 1000
+      if (Number.isFinite(seconds) && seconds >= 0) o.waited(seconds)
+    })
   }
 
   acquire(request: AdmissionRequest): Promise<AdmissionToken> {
@@ -88,6 +127,7 @@ export class ResourceAdmissionGate {
         resolve,
         reject,
         done: false,
+        startedAt: this.clock.now(),
         onAbort: () => this.finish(ticket, "aborted"),
         timer: undefined,
       }
@@ -97,6 +137,7 @@ export class ResourceAdmissionGate {
       )
       request.signal.addEventListener("abort", ticket.onAbort, { once: true })
       this.tickets.push(ticket)
+      this.observe((o) => o.waiting(this.tickets.length))
       if (request.signal.aborted) this.finish(ticket, "aborted")
       this.wake()
     })
@@ -117,6 +158,7 @@ export class ResourceAdmissionGate {
     ticket.request.signal.removeEventListener("abort", ticket.onAbort)
     const index = this.tickets.indexOf(ticket)
     if (index >= 0) this.tickets.splice(index, 1)
+    this.observeFinish(ticket, reason)
     ticket.reject(new AdmissionError(reason))
     this.wake()
   }
@@ -155,7 +197,7 @@ export class ResourceAdmissionGate {
           request,
         }
         const revision = this.revision
-        const allowed = await this.probe(snapshot)
+        const result = await this.probe(snapshot)
         if (ticket.done || this.closed || this.tickets[0] !== ticket) continue
         if (request.signal.aborted) {
           this.finish(ticket, "aborted")
@@ -166,7 +208,8 @@ export class ResourceAdmissionGate {
           continue
         }
         if (revision !== this.revision) continue
-        if (!allowed) {
+        if (result !== "granted") {
+          this.observe((o) => o.outcome(result))
           this.poll = this.clock.setTimeout(() => {
             this.poll = undefined
             this.wake()
@@ -179,6 +222,7 @@ export class ResourceAdmissionGate {
         ticket.done = true
         this.clock.clearTimeout(ticket.timer)
         request.signal.removeEventListener("abort", ticket.onAbort)
+        this.observeFinish(ticket, "granted")
         let durable = false
         let released = false
         ticket.resolve({
@@ -215,29 +259,34 @@ export class ResourceAdmissionGate {
     }
   }
 
-  private async probe(snapshot: AdmissionSnapshot): Promise<boolean> {
+  private async probe(
+    snapshot: AdmissionSnapshot,
+  ): Promise<"granted" | "disk" | "memory" | "both" | "unknown"> {
     let timer: unknown
     try {
       return await Promise.race([
         Promise.allSettled([
           Promise.resolve().then(() => this.probes.disk(snapshot)),
           Promise.resolve().then(() => this.probes.memory(snapshot)),
-        ]).then(
-          ([disk, memory]) =>
-            disk?.status === "fulfilled" &&
-            disk.value === true &&
-            memory?.status === "fulfilled" &&
-            memory.value === true,
-        ),
-        new Promise<boolean>((resolve) => {
+        ]).then(([disk, memory]) => {
+          if (disk?.status !== "fulfilled" || memory?.status !== "fulfilled")
+            return "unknown" as const
+          if (disk.value !== true && memory.value !== true)
+            return "both" as const
+          if (disk.value !== true) return "disk" as const
+          if (memory.value !== true) return "memory" as const
+          return "granted" as const
+        }),
+        new Promise<"unknown">((resolve) => {
           timer = this.clock.setTimeout(() => {
+            this.observe((o) => o.outcome("unknown"))
             this.close()
-            resolve(false)
+            resolve("unknown")
           }, this.policy.probeTimeoutMs)
         }),
       ])
     } catch {
-      return false
+      return "unknown"
     } finally {
       if (timer !== undefined) this.clock.clearTimeout(timer)
     }

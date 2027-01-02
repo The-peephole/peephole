@@ -51,6 +51,11 @@ import {
 import type { RenderResult } from "./prometheusFormat"
 import { workerSnapshotToMetrics } from "./workerMetricsAdapter"
 import type { WorkerMetrics } from "../preview-worker/workerMetrics"
+import type { AdmissionObserver } from "../preview-worker/resourceAdmission"
+import {
+  createResourceAdmissionObserver,
+  resourceAdmissionMetricDefinitions,
+} from "./resourceAdmissionMetrics"
 
 /**
  * Production composition of the metrics endpoint (M2).
@@ -75,6 +80,7 @@ import type { WorkerMetrics } from "../preview-worker/workerMetrics"
  */
 
 export interface MetricsRuntime {
+  readonly resourceAdmission: AdmissionObserver | undefined
   /** Observers for the preview API (M3); undefined when metrics are off, so nothing is attached. */
   readonly http: HttpRequestObserver | undefined
   readonly admission: PreviewAdmissionObserver | undefined
@@ -134,6 +140,7 @@ export interface MetricsRuntimeOptions {
 }
 
 const INERT: MetricsRuntime = Object.freeze({
+  resourceAdmission: undefined,
   http: undefined,
   admission: undefined,
   sandbox: undefined,
@@ -170,6 +177,7 @@ export function composeMetricsRuntime(
       ...collectorMetricDefinitions(),
       ...hostMetricDefinitions(),
       ...previewLatencyMetricDefinitions(),
+      ...resourceAdmissionMetricDefinitions(),
     ]
     const registry = createMetricsRegistry(own)
     registry.set("peephole_build_info", { version }, 1)
@@ -264,6 +272,7 @@ export function composeMetricsRuntime(
     })
 
     return {
+      resourceAdmission: createResourceAdmissionObserver(registry),
       http: httpMetrics.http,
       admission: httpMetrics.admission,
       sandbox: hostObservers.sandbox,
