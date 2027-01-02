@@ -205,6 +205,20 @@ function admissionPolicy() {
 }
 
 describe("worker-side build cache recheck (static previews)", () => {
+  it("allocates with the proposed 20-second wait and 120-second execution reserve", async () => {
+    const h = harness()
+    const admission = {
+      ...admissionPolicy(),
+      waitBudgetMs: 20_000,
+      minimumExecutionMs: 120_000,
+    }
+    const job = await h.control.create(request, "request-0000000020", user(20))
+    await h.worker({ admission, totalJobTimeoutMs: 180_000 }).run(dequeue(h))
+    expect(h.sandbox.allocatedIds).toHaveLength(1)
+    expect(h.sandbox.destroyedIds).toEqual(h.sandbox.allocatedIds)
+    expect((await h.control.get(job.job.id, user(20))).status).toBe("ready")
+  })
+
   it.each(["budget", "closed"] as const)(
     "does not allocate if %s changes while rechecking the job",
     async (scenario) => {
@@ -358,7 +372,11 @@ describe("worker-side build cache recheck (static previews)", () => {
     vi.useFakeTimers()
     try {
       const h = harness()
-      const admission = admissionPolicy()
+      const admission = {
+        ...admissionPolicy(),
+        waitBudgetMs: 20_000,
+        minimumExecutionMs: 120_000,
+      }
       const allocate = h.sandbox.allocate.bind(h.sandbox)
       let refused!: () => void
       const firstRefusal = new Promise<void>((resolve) => {

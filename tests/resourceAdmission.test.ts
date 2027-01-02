@@ -93,6 +93,44 @@ describe("resource admission", () => {
     await rejected
   })
 
+  it("admits immediately with a shorter wait budget than execution reserve", async () => {
+    const gate = create()
+    const token = await gate.acquire({
+      ...req(),
+      deadline: 180_000,
+      waitDeadline: 20_000,
+      minimumExecutionMs: 120_000,
+    })
+    token.release(true)
+  })
+
+  it.each([
+    { deadline: 180_000, expected: 20_000 },
+    { deadline: 130_000, expected: 10_000 },
+  ])(
+    "uses the earlier independent cutoff ($expected ms)",
+    async ({ deadline, expected }) => {
+      const gate = create(async () => false)
+      const result = gate.acquire({
+        ...req(),
+        deadline,
+        waitDeadline: 20_000,
+        minimumExecutionMs: 120_000,
+      })
+      let settled = false
+      void result.catch(() => {
+        settled = true
+      })
+      const rejected = expect(result).rejects.toMatchObject({
+        reason: "timeout",
+      })
+      await vi.advanceTimersByTimeAsync(expected - 1)
+      expect(settled).toBe(false)
+      await vi.advanceTimersByTimeAsync(1)
+      await rejected
+    },
+  )
+
   it("discards a late probe after cancellation and bounds blocked probes", async () => {
     let complete!: (value: boolean) => void
     let calls = 0
