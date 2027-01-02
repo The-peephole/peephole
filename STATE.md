@@ -1,6 +1,6 @@
 # STATE.md — where Peephole stands (update in the PR that changes it)
 
-Last verified: 2027-01-01 against `main` = `8489bba` (Metrics M1-M6 merged; #110 and #111 are Draft docs/harness). Rules: `AGENTS.md`. Verify with
+Last verified: 2027-01-02 (Singleflight section) against `main` = `71107f6`; the rest of this file was last verified 2027-01-01 at `8489bba` (Metrics M1-M6 merged; #110 and #111 are Draft docs/harness). Rules: `AGENTS.md`. Verify with
 `git log` and the code before trusting this file.
 
 ## Shipped baseline
@@ -11,6 +11,13 @@ Last verified: 2027-01-01 against `main` = `8489bba` (Metrics M1-M6 merged; #110
 - Observability P3A-1a/1b/1c merged (#81, #82+#83): structured worker log module, wired into the worker,
   lease lifecycle events, clock/sink failure safe. P3B-1 (#84) and P3A-1d (#86: production sink, `queueWaitMs`) merged. Inventory: `docs/P3_OBSERVABILITY_INVENTORY.md`.
 - Merged after #91: #92 (`install-runsc.sh`: no `| head -n 1` under `pipefail`, SIGPIPE defect reproduced and fixed), #93 (deterministic fake-timer tests for the `stop()` grace period; product code was correct), #94 (P4A/P4C results, M11 host requirements, script safety rules) and #95 (`tests/realServerReadiness.test.ts`: opt-in real production server `/healthz` and `/readyz` harness R0-R3 with portable verdict tests; merge commit `48319a3`, validated on the exact commit `4306169`).
+
+## Singleflight (status 2027-01-02, main `71107f6`)
+
+- Merged: queue-level Singleflight (lease arbitration `PEEPHOLE_QUEUE_SINGLEFLIGHT`, **default OFF**, #116), migration 006 with claim column, index and claim-clearing trigger (#115), lease-attempt fencing with atomic ready + cache publication and the lease-lost loop fix (#118), state-machine regression tests (#114), two-worker end-to-end test (#122), design (#113, `docs/SINGLEFLIGHT_DESIGN.md`), three gauges 562 -> 565 series (#123).
+- Official real-host comparison at W=2 (evidence `C:devevidencepeepholeP5-SINGLEFLIGHT-AFTER-W2`, `RESULTS-AFTER.md`): ON 15/15 runs: same-key R=2 and R=6 build 2 -> 1 and sandbox allocation 2 -> 1 (all runs), different keys unchanged at 2/2; all jobs ready, cleanup failures 0, host clean after every run; followers used no slot and no extra attempt. OFF control (1 per scenario) on the same main behaves like the baseline. Latency: no per-request gain for R=2 (the follower waits for its leader), shorter wall time for R=6 only because one build is saved. Limits: harness-level jobs (no HTTP), n=5 ON vs 5 baseline on an older main, n=1 control.
+- Open: harness PR #124 (Draft, tests only: ON/OFF switch, gauges in rows, `control-w2` mode); `lock_timeout` on the lease statement, failure sharing for deterministic failures, physical sandbox singleness (see the design), the default stays OFF until the owner decides.
+- Resource Scheduling may start when: (1) the owner accepts these results and the default decision is made (or kept OFF); (2) #124 is merged or its switch is otherwise available for later comparisons; (3) a design states which resource is scheduled (sandbox slots, disk admission, network leases) and how it interacts with the lease-arbitration filter and the fence (lock order queue row -> job row -> artifact row must not change); (4) a baseline at W=4/R=12 is planned separately (not done here); (5) no product change before a measured bottleneck that Singleflight does not remove (the C scenario, different keys, is the remaining cost).
 
 ## In flight
 
