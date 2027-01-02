@@ -319,6 +319,25 @@ describeWithPostgres(
         [job.id],
       )
       await running
+      expect(await r.queue.acknowledge(job.id, "worker-a", 1)).toBe(false)
+      expect(await r.queue.release(job.id, "worker-a", new Date(), 1)).toBe(
+        false,
+      )
+      await pool.query(
+        "UPDATE peephole_preview_jobs SET expires_at = clock_timestamp() - interval '1 second' WHERE id = $1",
+        [job.id],
+      )
+      await expect(
+        r.control.isWorkerJobActive(job.id, {
+          workerId: "worker-a",
+          attempt: 1,
+        }),
+      ).rejects.toMatchObject({ name: "LeaseLostError" })
+      const jobs = await pool.query<{ status: string }>(
+        "SELECT status FROM peephole_preview_jobs WHERE id = $1",
+        [job.id],
+      )
+      expect(jobs.rows).toEqual([{ status: "fetching" }])
       const rows = await pool.query<{ status: string; attempts: number }>(
         "SELECT status, attempts FROM peephole_preview_queue WHERE job_id = $1",
         [job.id],
@@ -326,6 +345,63 @@ describeWithPostgres(
       expect(rows.rows).toEqual([{ status: "leased", attempts: 1 }])
       expect(r.sandbox.allocatedIds).toHaveLength(0)
       expect(failures).toEqual([])
+    })
+
+    it("fences an expired attempt before allocating even before renewal detects it", async () => {
+      let entered!: () => void
+      const waiting = new Promise<void>((resolve) => {
+        entered = resolve
+      })
+      const gate = new ResourceAdmissionGate(
+        {
+          disk: async (s) => {
+            if (s.pendingDiskBytes > 0) entered()
+            return s.pendingDiskBytes === 0
+          },
+          memory: async () => true,
+        },
+        {
+          now: () => performance.now(),
+          setTimeout: (fn, ms) => setTimeout(fn, ms),
+          clearTimeout: (id) =>
+            clearTimeout(id as ReturnType<typeof setTimeout>),
+        },
+        { pollMs: 1000, probeTimeoutMs: 1000 },
+      )
+      const held = await gate.acquire({
+        diskBytes: 1,
+        memoryBytes: 1,
+        deadline: performance.now() + 30000,
+        minimumExecutionMs: 0,
+        signal: new AbortController().signal,
+      })
+      const r = rig(true, {
+        admission: {
+          gate,
+          now: () => performance.now(),
+          waitBudgetMs: 20000,
+          minimumExecutionMs: 0,
+          retryDelayMs: 10,
+          diskBytes: 1,
+          memoryBytes: 1,
+          isCleanDiskShortage: () => false,
+        },
+      })
+      const job = await r.admit(commitOf())
+      const running = r.loop("worker-a").runOnce()
+      await waiting
+      await pool.query(
+        "UPDATE peephole_preview_queue SET lease_expires_at = clock_timestamp() - interval '1 second' WHERE job_id = $1",
+        [job.id],
+      )
+      held.release(true)
+      await running
+      expect(r.sandbox.allocatedIds).toHaveLength(0)
+      const rows = await pool.query<{ status: string; attempts: number }>(
+        "SELECT status, attempts FROM peephole_preview_queue WHERE job_id = $1",
+        [job.id],
+      )
+      expect(rows.rows).toEqual([{ status: "leased", attempts: 1 }])
     })
   },
 )

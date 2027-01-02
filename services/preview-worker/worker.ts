@@ -1,4 +1,4 @@
-import type { PreviewJobErrorCode, QueuedPreviewJob } from "../../types/preview"
+﻿import type { PreviewJobErrorCode, QueuedPreviewJob } from "../../types/preview"
 import { validateBuildPlan } from "../../core/preview/buildAdapters"
 import { RunnerDiskLimitError } from "./local/commandRunner"
 import {
@@ -138,7 +138,12 @@ export class PreviewJobWorker {
     timeout.unref()
     const check = async () => {
       try {
-        if (!(await this.controlPlane.isWorkerJobActive(queued.jobId)))
+        if (
+          !(await this.controlPlane.isWorkerJobActive(
+            queued.jobId,
+            options.fence,
+          ))
+        )
           controller.abort()
       } catch {
         // Losing contact with the control plane must stop untrusted execution.
@@ -173,7 +178,13 @@ export class PreviewJobWorker {
       signal.throwIfAborted()
       // Cancelled or expired jobs must not cost a sandbox: isWorkerJobActive also applies
       // the job deadline, which startWorkerJob does not.
-      if (!(await this.controlPlane.isWorkerJobActive(queued.jobId))) return
+      if (
+        !(await this.controlPlane.isWorkerJobActive(
+          queued.jobId,
+          options.fence,
+        ))
+      )
+        return
       if (admission && admissionJobStart !== undefined) {
         const deadline = Math.min(
           admissionJobStart + totalMs,
@@ -188,7 +199,13 @@ export class PreviewJobWorker {
             signal,
           })
           signal.throwIfAborted()
-          if (!(await this.controlPlane.isWorkerJobActive(queued.jobId))) return
+          if (
+            !(await this.controlPlane.isWorkerJobActive(
+              queued.jobId,
+              options.fence,
+            ))
+          )
+            return
           signal.throwIfAborted()
           const filled = await this.controlPlane.completeFromCache(
             queued.jobId,
@@ -199,6 +216,14 @@ export class PreviewJobWorker {
             log.jobCompleted(startedAt)
             return
           }
+          signal.throwIfAborted()
+          if (
+            !(await this.controlPlane.isWorkerAttemptActive(
+              queued.jobId,
+              options.fence,
+            ))
+          )
+            return
           signal.throwIfAborted()
           const allocationStartedAt = log.now()
           try {

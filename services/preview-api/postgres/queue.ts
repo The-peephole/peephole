@@ -215,6 +215,7 @@ export class PostgresPreviewQueue
       `
         DELETE FROM peephole_preview_queue
         WHERE job_id = $1 AND status = 'leased' AND lease_owner = $2 AND attempts = $3
+          AND lease_expires_at > clock_timestamp()
       `,
       [jobId, workerId, attempt],
     )
@@ -236,6 +237,7 @@ export class PostgresPreviewQueue
             lease_expires_at = NULL,
             updated_at = now()
         WHERE job_id = $1 AND status = 'leased' AND lease_owner = $2 AND attempts = $4
+          AND lease_expires_at > clock_timestamp()
       `,
       [jobId, workerId, availableAt, attempt],
     )
