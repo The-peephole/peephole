@@ -123,3 +123,8 @@ boundaries, no concurrency default change, heavy or system-changing runs only wi
 
 - #127 and #128 are merged at `27e8f46` and `6aae8b7`: process-local gate and static-worker injection seams, with allocation-time deadline and closed-gate checks. Production does not wire admission at this baseline. Singleflight remains default OFF.
 - The memory probe/configuration, metrics and controlled verification harness are proposed separately in #129–#131. They are not real-host performance or isolation evidence. Any enablement, numeric policy and real-host run require separate review and approval.
+
+## Resource Scheduling follow-up (2027-01-03)
+
+- #132 separated the admission wait deadline from the total job deadline (squash `7d588c78ca8c86572af00b75f2c34772228da1e7`). #129 wired the opt-in memory probe and static-worker admission in production (squash `d5ceb6c69c80b37eddd097481b35b2150b2a7600`). Resource Scheduling and Singleflight remain OFF by default. Memory accounting is advisory, process-local and limited to visible cgroup ancestors; it is not a host-wide reservation.
+- The staged host protocol is in `docs/RESOURCE_SCHEDULING_VERIFICATION.md`. Synthetic tests are not real-host evidence, and an executable host driver and separate approval are still required. Existing evidence and foreign host state must be preserved.
