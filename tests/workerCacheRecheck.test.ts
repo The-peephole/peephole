@@ -205,6 +205,41 @@ function admissionPolicy() {
 }
 
 describe("worker-side build cache recheck (static previews)", () => {
+  it.each(["budget", "closed"] as const)(
+    "does not allocate if %s changes while rechecking the job",
+    async (scenario) => {
+      const h = harness()
+      const admission = admissionPolicy()
+      let elapsed = 0
+      admission.now = () => performance.now() + elapsed
+      admission.minimumExecutionMs = 1000
+      let entered!: () => void
+      let release!: () => void
+      const waiting = new Promise<void>((resolve) => {
+        entered = resolve
+      })
+      const resume = new Promise<void>((resolve) => {
+        release = resolve
+      })
+      const check = h.control.isWorkerAttemptActive.bind(h.control)
+      vi.spyOn(h.control, "isWorkerAttemptActive").mockImplementation(
+        async (...args) => {
+          entered()
+          await resume
+          return check(...args)
+        },
+      )
+      await h.control.create(request, "request-0000000019", user(19))
+      const running = h.worker({ admission }).run(dequeue(h))
+      await waiting
+      if (scenario === "budget") elapsed = 10_000
+      else admission.gate.close()
+      release()
+      await running
+      expect(h.sandbox.allocatedIds).toHaveLength(0)
+      expect(h.publisher.calls).toHaveLength(0)
+    },
+  )
   it("does not fail, allocate, or publish when the lease is lost while waiting", async () => {
     const h = harness()
     let entered!: () => void

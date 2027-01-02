@@ -13,7 +13,11 @@ import type { PreviewControlPlane } from "../preview-api/controlPlane"
 import { isLeaseLost } from "../preview-api/errors"
 import type { LeaseFence } from "../preview-api/ports"
 import { DEFAULT_RUNNER_TIMEOUTS } from "../../core/runner/runnerLimits"
-import type { AdmissionToken, ResourceAdmissionGate } from "./resourceAdmission"
+import {
+  AdmissionError,
+  type AdmissionToken,
+  type ResourceAdmissionGate,
+} from "./resourceAdmission"
 import type {
   ArtifactPublisher,
   BuildExecutor,
@@ -225,6 +229,14 @@ export class PreviewJobWorker {
           )
             return
           signal.throwIfAborted()
+          const beforeAllocation = admission.now()
+          if (beforeAllocation >= admissionJobStart + totalMs) {
+            timedOut = true
+            throw new AdmissionError("timeout")
+          }
+          if (beforeAllocation >= deadline - admission.minimumExecutionMs)
+            throw new AdmissionError("timeout")
+          admissionToken.assertCanAllocate()
           const allocationStartedAt = log.now()
           try {
             workspace = await this.sandbox.allocate(queued.jobId)
