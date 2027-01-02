@@ -118,3 +118,8 @@ boundaries, no concurrency default change, heavy or system-changing runs only wi
 
 - Design only: `docs/RESOURCE_SCHEDULING_DESIGN.md`, based on `84cd49a`; #124 and #125 are merged. Proposed default-off process-local static-worker admission gate, with existing allocator and fencing authoritative. No product implementation, benchmark or default change in this work.
 - Local admission holds a worker slot and its first lease attempt; it cannot coordinate backend workers or other processes. Memory thresholds, bounded wait and real-host approval remain open. W=4/R=12 is not authorized by this design.
+
+## Resource Scheduling implementation baseline (2027-01-02)
+
+- #127 and #128 are merged at `27e8f46` and `6aae8b7`: process-local gate and static-worker injection seams, with allocation-time deadline and closed-gate checks. Production does not wire admission at this baseline. Singleflight remains default OFF.
+- The memory probe/configuration, metrics and controlled verification harness are proposed separately in #129–#131. They are not real-host performance or isolation evidence. Any enablement, numeric policy and real-host run require separate review and approval.
