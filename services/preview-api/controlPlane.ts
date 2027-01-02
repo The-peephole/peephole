@@ -509,12 +509,20 @@ export class PreviewControlPlane {
     await this.store.update(
       jobId,
       (job) => {
-        active =
+        if (
           ACTIVE_STATUSES.has(job.status) &&
-          new Date(job.expiresAt).getTime() > this.now().getTime()
+          new Date(job.expiresAt).getTime() <= this.now().getTime()
+        ) {
+          return {
+            ...transition(job, "failed", this.now()),
+            errorCode: "RUNNER_TIMEOUT",
+            errorMessage: SAFE_ERROR_MESSAGES.RUNNER_TIMEOUT,
+          }
+        }
+        active = ACTIVE_STATUSES.has(job.status)
         return job
       },
-      undefined,
+      this.onTerminal,
       { fence },
     )
     return active
