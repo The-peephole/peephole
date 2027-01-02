@@ -128,3 +128,5 @@ boundaries, no concurrency default change, heavy or system-changing runs only wi
 
 - #132 separated the admission wait deadline from the total job deadline (squash `7d588c78ca8c86572af00b75f2c34772228da1e7`). #129 wired the opt-in memory probe and static-worker admission in production (squash `d5ceb6c69c80b37eddd097481b35b2150b2a7600`). Resource Scheduling and Singleflight remain OFF by default. Memory accounting is advisory, process-local and limited to visible cgroup ancestors; it is not a host-wide reservation.
 - The staged host protocol is in `docs/RESOURCE_SCHEDULING_VERIFICATION.md`. Synthetic tests are not real-host evidence, and an executable host driver and separate approval are still required. Existing evidence and foreign host state must be preserved.
+
+- #130 added bounded admission metrics (squash `6cc1d5e610230171333141ce3e473168d9e812d9`): 585 total series against the 600-series cap. Refusals are sampled probe outcomes, not counts of unique jobs.
