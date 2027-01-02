@@ -113,3 +113,8 @@ boundaries, no concurrency default change, heavy or system-changing runs only wi
 - Metrics M1-M6 are merged (562 series, cap 600, `docs/METRICS_DESIGN.md`); the allocator self-wait fix (#106) and S6 (#108) are merged. Real-host evidence: `P5-METRICS-M5M6-REAL`, `-DIAG`, `-D3D4` (outside the repository).
 - P2D Stage 2 (shared in-flight build execution) is the Singleflight work: designed in `docs/SINGLEFLIGHT_DESIGN.md` once merged; not implemented. Baseline and pilot scope: `docs/SINGLEFLIGHT_BASELINE_PLAN.md`.
 - Open: an intermittent leftover sandbox bundle seen once in a W=1 pilot (unexplained, not reproduced in D1/D3); the `null-netns` mount per runsc state root (F-4).
+
+## Resource Scheduling design (2027-01-02)
+
+- Design only: `docs/RESOURCE_SCHEDULING_DESIGN.md`, based on `84cd49a`; #124 and #125 are merged. Proposed default-off process-local static-worker admission gate, with existing allocator and fencing authoritative. No product implementation, benchmark or default change in this work.
+- Local admission holds a worker slot and its first lease attempt; it cannot coordinate backend workers or other processes. Memory thresholds, bounded wait and real-host approval remain open. W=4/R=12 is not authorized by this design.
