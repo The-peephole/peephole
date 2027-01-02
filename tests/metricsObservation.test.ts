@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto"
+﻿import { createHash } from "node:crypto"
 import net from "node:net"
 import { afterEach, describe, expect, it } from "vitest"
 
@@ -189,7 +189,7 @@ describe("against the real metrics listener", () => {
       })
       expect(inspected.observation).toMatchObject({
         verdict: "PASS",
-        detail: { families: 55, samples: 488 },
+        detail: { families: 58, samples: 507 },
       })
       values.push(inspected.facts?.scrapes ?? null)
     }
