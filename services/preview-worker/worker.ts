@@ -15,6 +15,7 @@ import type { LeaseFence } from "../preview-api/ports"
 import { DEFAULT_RUNNER_TIMEOUTS } from "../../core/runner/runnerLimits"
 import {
   AdmissionError,
+  admissionCutoff,
   type AdmissionToken,
   type ResourceAdmissionGate,
 } from "./resourceAdmission"
@@ -190,16 +191,19 @@ export class PreviewJobWorker {
       )
         return
       if (admission && admissionJobStart !== undefined) {
-        const deadline = Math.min(
-          admissionJobStart + totalMs,
-          admission.now() + admission.waitBudgetMs,
-        )
+        const deadline = admissionJobStart + totalMs
+        const waitDeadline = admission.now() + admission.waitBudgetMs
+        const timing = {
+          deadline,
+          waitDeadline,
+          minimumExecutionMs: admission.minimumExecutionMs,
+        }
+        const cutoff = admissionCutoff(timing)
         for (;;) {
           admissionToken = await admission.gate.acquire({
             diskBytes: admission.diskBytes,
             memoryBytes: admission.memoryBytes,
-            deadline,
-            minimumExecutionMs: admission.minimumExecutionMs,
+            ...timing,
             signal,
           })
           signal.throwIfAborted()
@@ -230,12 +234,11 @@ export class PreviewJobWorker {
             return
           signal.throwIfAborted()
           const beforeAllocation = admission.now()
-          if (beforeAllocation >= admissionJobStart + totalMs) {
+          if (beforeAllocation >= deadline) {
             timedOut = true
             throw new AdmissionError("timeout")
           }
-          if (beforeAllocation >= deadline - admission.minimumExecutionMs)
-            throw new AdmissionError("timeout")
+          if (beforeAllocation >= cutoff) throw new AdmissionError("timeout")
           admissionToken.assertCanAllocate()
           const allocationStartedAt = log.now()
           try {
@@ -251,8 +254,7 @@ export class PreviewJobWorker {
             admissionToken = undefined
             if (!cleanShortage) throw error
             signal.throwIfAborted()
-            const remaining =
-              deadline - admission.minimumExecutionMs - admission.now()
+            const remaining = cutoff - admission.now()
             if (remaining <= 0) throw error
             await admissionRetryDelay(
               Math.min(admission.retryDelayMs, Math.ceil(remaining)),

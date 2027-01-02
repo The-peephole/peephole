@@ -10,7 +10,10 @@ export interface AdmissionRequest {
   diskBytes: number
   /** Additional future growth, not already measured resident memory. */
   memoryBytes: number
+  /** Absolute job deadline, on the injected monotonic clock. */
   deadline: number
+  /** Independent admission wait cutoff; never extended by retries. */
+  waitDeadline?: number
   minimumExecutionMs: number
   signal: AbortSignal
 }
@@ -113,13 +116,16 @@ export class ResourceAdmissionGate {
     nonnegative(request.diskBytes)
     nonnegative(request.memoryBytes)
     nonnegative(request.minimumExecutionMs)
-    if (!Number.isFinite(request.deadline))
+    if (
+      !Number.isFinite(request.deadline) ||
+      (request.waitDeadline !== undefined &&
+        !Number.isFinite(request.waitDeadline))
+    )
       throw new RangeError("Invalid deadline")
     if (this.closed) return Promise.reject(new AdmissionError("closed"))
     if (request.signal.aborted)
       return Promise.reject(new AdmissionError("aborted"))
-    const remaining =
-      request.deadline - request.minimumExecutionMs - this.clock.now()
+    const remaining = admissionCutoff(request) - this.clock.now()
     if (remaining <= 0) return Promise.reject(new AdmissionError("timeout"))
     return new Promise((resolve, reject) => {
       const ticket: Ticket = {
@@ -181,7 +187,7 @@ export class ResourceAdmissionGate {
           this.finish(ticket, "aborted")
           continue
         }
-        if (this.clock.now() >= request.deadline - request.minimumExecutionMs) {
+        if (this.clock.now() >= admissionCutoff(request)) {
           this.finish(ticket, "timeout")
           continue
         }
@@ -203,7 +209,7 @@ export class ResourceAdmissionGate {
           this.finish(ticket, "aborted")
           continue
         }
-        if (this.clock.now() >= request.deadline - request.minimumExecutionMs) {
+        if (this.clock.now() >= admissionCutoff(request)) {
           this.finish(ticket, "timeout")
           continue
         }
@@ -291,6 +297,19 @@ export class ResourceAdmissionGate {
       if (timer !== undefined) this.clock.clearTimeout(timer)
     }
   }
+}
+
+/** Reserve execution time from the job deadline, not from the wait budget. */
+export function admissionCutoff(
+  request: Pick<
+    AdmissionRequest,
+    "deadline" | "waitDeadline" | "minimumExecutionMs"
+  >,
+): number {
+  return Math.min(
+    request.deadline - request.minimumExecutionMs,
+    request.waitDeadline ?? Infinity,
+  )
 }
 
 function nonnegative(value: number): void {
