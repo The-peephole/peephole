@@ -13,6 +13,7 @@ import { readPreviewApiServerConfig } from "../preview-api/serverConfig"
 import { createConfiguredGitHubGateway } from "../preview-api/githubGatewayConfig"
 import { startNodePreviewApi } from "../preview-api/startNodeServer"
 import { composeProductionWorker } from "../preview-worker/gvisor/composeProductionWorker"
+import { createProductionResourceAdmission } from "./resourceAdmissionRuntime"
 import { GVisorOrphanReaper } from "../preview-worker/gvisor/gvisorOrphanReaper"
 import { VethNatNetworkProvisioner } from "../preview-worker/gvisor/networkNamespace"
 import { NetworkOrphanReaper } from "../preview-worker/gvisor/networkOrphanReaper"
@@ -273,6 +274,14 @@ async function main(): Promise<void> {
     })
     return jobOutsideBytes
   }
+  const resourceAdmission = await createProductionResourceAdmission({
+    config: productionConfig.resourceAdmission,
+    disk: diskManager,
+    expectedOutsideBytes: cachedJobOutsideBytes,
+    hardLimitBytes: productionConfig.sandboxDiskBytes,
+  }).catch(() => {
+    throw new Error("Resource admission initialization failed.")
+  })
   const readiness = new ReadinessProbe({
     checks: [
       databaseCheck([
@@ -336,6 +345,7 @@ async function main(): Promise<void> {
     composition.controlPlane.setLatencyObserver(metrics.preview)
 
   const worker = composeProductionWorker(composition.controlPlane, {
+    admission: resourceAdmission,
     log: workerObservability.sink,
     baseRootfsImage: productionConfig.baseRootfsImage,
     bundlesRootDir: productionConfig.bundlesRootDir,
@@ -550,6 +560,7 @@ async function main(): Promise<void> {
     await fullStackWorkerDone.catch(() => undefined)
     backendWorkerController.abort()
     await backendWorkerDone.catch(() => undefined)
+    resourceAdmission?.gate.close()
     staticWorkerController.abort()
     await workerLoopsDone.catch(() => undefined)
     workerObservability.logSnapshot()
